@@ -1,9 +1,14 @@
-"""Core somatic marker-unit classification and Cancer Hotspots v2 lookup."""
+"""Core marker-unit classification, inverse-depth clone-rate estimation, and specimen dilution."""
 import os
 import struct
 import numpy as np
 import pandas as pd
+from scipy import stats
 
+N_ORAL = 1042
+DX_TOTAL_ORAL = 693208.0
+DX_MEAN_ORAL = DX_TOTAL_ORAL / N_ORAL
+GRID = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05]
 TRUNC = ['Nonsense', 'Frameshift', 'Essential_Splice']
 
 # Tumour-suppressor genes with loss-of-function truncating variants included in reportable units
@@ -204,4 +209,259 @@ def classify(df, gcol='gene'):
     out['reportable'] = unit.notna()
     out['nonsyn'] = ~imp.isin(['Synonymous', 'noncoding', 'refmismatch', 'other'])
     return out
+
+
+def gene_or_prom_dx(norm_df, N=N_ORAL, pseudo_sites=10.0):
+    """Harmonic-mean cumulative duplex coverage across N donors per coding gene and TERT:promoter,
+    shrunk toward panel mean DX_MEAN_ORAL with pseudo-weight of 10 called sites."""
+    sub = norm_df[norm_df.gene.notna()].copy()
+    loc = np.where(sub.impact == 'Promoter_hotspot', 'TERT:promoter', sub.gene.astype(str))
+    inv_dc = 1.0 / sub.duplex_cov.clip(lower=50.0).values
+    sum_inv = pd.Series(inv_dc, index=sub.index).groupby(loc).sum()
+    cnt = pd.Series(1.0, index=sub.index).groupby(loc).sum()
+    dx = N * (cnt + pseudo_sites) / (sum_inv + pseudo_sites / DX_MEAN_ORAL)
+    return dx.to_dict()
+
+
+def lam_table(
+    norm_df,
+    by='unit',
+    grid=(0.001, 0.002, 0.005, 0.01, 0.02, 0.05),
+    N=N_ORAL,
+    subset=None,
+    boot=None,
+    min_elig=30,
+    depth_correct=True,
+    minreads=3,
+    use_consistency=True,
+):
+    """Horvitz-Thompson inverse-depth background clone-rate estimator across VAF thresholds."""
+    sub = norm_df if subset is None else norm_df[subset]
+    sub = sub[sub[by].notna()]
+    bw = np.ones(len(sub), dtype=float) if boot is None else boot.poisson(1, len(sub)).astype(float)
+    codes, uniques = pd.factorize(sub[by].values, sort=True)
+    n_groups = len(uniques)
+    tot = np.bincount(codes, weights=bw, minlength=n_groups)
+
+    snv_mask = (sub.type == 'snv').values
+    nn_vals = sub.nn.values
+    uv_vals = sub.uv.values
+    k_vals = sub.k.values
+    inv_d = 1.0 / sub.duplex_cov.clip(lower=50.0).values
+    exp_dup = (sub.duplex_cov * sub.uv).values
+    cons = (
+        (stats.poisson.cdf(sub.times_called.values, np.clip(exp_dup, 1e-9, None)) >= 1e-3)
+        if use_consistency
+        else np.ones(len(sub), dtype=bool)
+    )
+    p_det = 1.0 - np.exp(-exp_dup)
+    inv_p = 1.0 / np.clip(p_det, 0.05, 1.0)
+
+    g_snv = np.bincount(codes, weights=snv_mask * bw, minlength=n_groups)
+    g_inv_all = np.bincount(codes, weights=np.where(snv_mask, inv_d * bw, 0.0), minlength=n_groups)
+
+    out = {}
+    for t in grid:
+        elig = snv_mask & (nn_vals >= minreads / t)
+        hit = elig & (uv_vals >= t) & (k_vals >= minreads) & cons
+        weights = np.where(hit, inv_p, 0.0)
+        w_sum = np.bincount(codes, weights=weights * bw, minlength=n_groups)
+        if depth_correct:
+            inv_el = np.where(elig, inv_d * bw, 0.0)
+            q_global = inv_el.sum() / max((snv_mask * inv_d * bw).sum(), 1e-9)
+            g_inv_el = np.bincount(codes, weights=inv_el, minlength=n_groups)
+            prior_snvs = 20.0
+            q_unit = (g_inv_el + prior_snvs * (q_global / DX_MEAN_ORAL)) / (g_inv_all + prior_snvs / DX_MEAN_ORAL)
+            e_corr = g_snv * q_unit
+            rate_global = (weights * bw).sum() / max((snv_mask * bw).sum() * q_global, 1.0)
+            w_prior = np.maximum(0.0, float(min_elig) - e_corr)
+            shape = (w_sum + w_prior * rate_global) / np.maximum(e_corr, float(min_elig))
+        else:
+            e_raw = np.bincount(codes, weights=elig * bw, minlength=n_groups)
+            shape_global = (weights * bw).sum() / max((elig * bw).sum(), 1.0)
+            shape = np.where(e_raw >= min_elig, w_sum / np.maximum(e_raw, 1.0), np.nan)
+            shape = np.where(np.isnan(shape), (w_sum + shape_global * min_elig) / (e_raw + min_elig), shape)
+        out[t] = (shape * tot) / N
+
+    lam_df = pd.DataFrame(out, index=uniques)
+    vals = np.maximum.accumulate(lam_df.values[:, ::-1], axis=1)[:, ::-1]
+    return pd.DataFrame(vals, index=lam_df.index, columns=lam_df.columns)
+
+
+def unit_lambda(norm_df, units=None, grid=GRID, boot=None, **kw):
+    """Expected background clones per donor with VAF >= t for each reportable marker unit."""
+    lam_df = lam_table(norm_df[norm_df.reportable], by='unit', grid=tuple(grid), boot=boot, **kw)
+    if units is not None:
+        lam_df = lam_df.reindex(units).fillna(0.0)
+    return lam_df
+
+
+def unit_molec(norm_df, units=None, locus_correct=True):
+    rep = norm_df[norm_df.reportable]
+    tc_sum = rep.groupby('unit').times_called.sum()
+    if locus_correct:
+        dx_map = gene_or_prom_dx(norm_df)
+        dxs = pd.Series({u: dx_map.get(u if u == 'TERT:promoter' else u.split(':')[0], DX_TOTAL_ORAL) for u in tc_sum.index})
+        mol = tc_sum / dxs
+    else:
+        mol = tc_sum / DX_TOTAL_ORAL
+    return mol.reindex(units).fillna(0.0) if units is not None else mol
+
+
+def tumour_units(mut_df, sids):
+    sub = mut_df[mut_df.reportable & mut_df.sid.isin(sids)]
+    return (
+        sub.groupby('sid').unit.agg(lambda x: sorted(set(x)))
+        .reindex(sorted(sids))
+        .apply(lambda x: x if isinstance(x, list) else [])
+    )
+
+
+def tumour_hit_counts(mut_df, sids, units_set):
+    """Per-sample count of reportable mutations within units_set (for 2-hit tumour coverage)."""
+    sub = mut_df[mut_df.reportable & mut_df.sid.isin(sids) & mut_df.unit.isin(units_set)]
+    return sub.groupby('sid').size().reindex(sorted(sids)).fillna(0).astype(int)
+
+
+def msk_panel_gene_sets():
+    """Infer cumulative assayed gene sets for MSK-IMPACT341/410/468/505 across MSK HNSCC mutation calls."""
+    hm = pd.read_csv('data/cbio/hn_mutations.tsv', sep='\t', low_memory=False)
+    msk_studies = [s for s in hm.study.unique() if 'msk' in s]
+    sm = pd.concat(
+        [pd.read_csv(f'data/cbio/{s}_hn_samples.tsv', sep='\t', index_col=0, low_memory=False).assign(study=s) for s in msk_studies]
+    ).copy()
+    sm['sid'] = sm.index
+    mm = hm[hm.study.isin(msk_studies)].merge(sm[['sid', 'study', 'GENE_PANEL']], left_on=['sampleId', 'study'], right_on=['sid', 'study'])
+    g341 = set(mm[mm.GENE_PANEL == 'IMPACT341']['gene.hugoGeneSymbol'].dropna()) | {'TERT'}
+    g410 = g341 | set(mm[mm.GENE_PANEL == 'IMPACT410']['gene.hugoGeneSymbol'].dropna())
+    g468 = g410 | set(mm[mm.GENE_PANEL == 'IMPACT468']['gene.hugoGeneSymbol'].dropna())
+    g505 = g468 | set(mm[mm.GENE_PANEL == 'IMPACT505']['gene.hugoGeneSymbol'].dropna())
+    return {'IMPACT341': g341, 'IMPACT410': g410, 'IMPACT468': g468, 'IMPACT505': g505}
+
+
+def resolve_msk_panel(sid_series, panel_series):
+    suf_map = {'IM3': 'IMPACT341', 'IM5': 'IMPACT410', 'IM6': 'IMPACT468', 'IM7': 'IMPACT505'}
+    out = []
+    for sid, pnl in zip(sid_series.astype(str), panel_series.astype(str)):
+        if pnl in ('IMPACT341', 'IMPACT410', 'IMPACT468', 'IMPACT505'):
+            out.append(pnl)
+        else:
+            tag = sid.split('-')[-1] if '-' in sid else ''
+            out.append(suf_map.get(tag, 'IMPACT410'))
+    return pd.Series(out, index=sid_series.index)
+
+
+def platform_unit_prevalence(mut_df, sample_df, units):
+    """Compute platform-aware OSCC prevalence per marker unit across TCGA (n=310) and MSK (n=182),
+    excluding unassayed gene-cohort pairs from denominators."""
+    oral_t = sorted(sample_df[(sample_df.cohort == 'TCGA') & sample_df.oral].sid)
+    sm_msk = sample_df[(sample_df.cohort == 'MSK') & sample_df.oral].copy()
+    sm_msk['resolved_panel'] = resolve_msk_panel(sm_msk.sid, sm_msk.panel)
+    oral_m = sorted(sm_msk.sid)
+    pg_sets = msk_panel_gene_sets()
+
+    mt = mut_df[mut_df.reportable & mut_df.sid.isin(oral_t)]
+    mm = mut_df[mut_df.reportable & mut_df.sid.isin(oral_m)]
+    hits_t = mt.groupby('unit').sid.nunique().to_dict()
+    hits_m = mm.groupby('unit').sid.nunique().to_dict()
+
+    panel_counts = sm_msk.resolved_panel.value_counts().to_dict()
+    rows = []
+    for u in units:
+        gene = u.split(':')[0]
+        if u == 'TERT:promoter':
+            n_t, h_t = 0, 0
+        else:
+            n_t, h_t = len(oral_t), hits_t.get(u, 0)
+        n_m = sum(cnt for pnl, cnt in panel_counts.items() if gene in pg_sets.get(pnl, set()))
+        h_m = hits_m.get(u, 0)
+        p_t = h_t / n_t if n_t > 0 else np.nan
+        p_m = h_m / n_m if n_m > 0 else np.nan
+        prev = (h_t + h_m) / (n_t + n_m) if (n_t + n_m) > 0 else 0.0
+        rows.append((u, n_t, h_t, p_t, n_m, h_m, p_m, prev))
+    df = pd.DataFrame(
+        rows,
+        columns=['unit', 'n_TCGA_assayed', 'hits_TCGA', 'prev_TCGA', 'n_MSK_assayed', 'hits_MSK', 'prev_MSK', 'prev'],
+    ).set_index('unit')
+    return df, pg_sets['IMPACT468']
+
+
+def lam_interp_arr(y_row, t, g_arr, tail_from=0.02):
+    y = y_row.copy()
+    for j in range(len(y) - 1):
+        if y[j] > 0 and y[j] * N_ORAL < 15.0:
+            y[j + 1] = min(y[j + 1], y[j] * (g_arr[j] / g_arr[j + 1]))
+
+    def emp(tv):
+        if tv >= g_arr[-1]:
+            return float(y[-1] * (g_arr[-1] / tv) ** 2.0)
+        if tv <= g_arr[0]:
+            slope = np.log(max(y[0], 1e-12) / max(y[1], 1e-12)) / np.log(g_arr[1] / g_arr[0]) if y[1] > 0 else 2.0
+            return float(y[0] * (g_arr[0] / tv) ** min(max(slope, 0.5), 3.0))
+        idx = int(np.searchsorted(g_arr, tv, side='right')) - 1
+        if y[idx] <= 0:
+            return 0.0
+        y0, y1 = y[idx], max(y[idx + 1], 1e-12)
+        return float(
+            np.exp(
+                np.log(y0)
+                + (np.log(tv) - np.log(g_arr[idx])) * (np.log(y1) - np.log(y0)) / (np.log(g_arr[idx + 1]) - np.log(g_arr[idx]))
+            )
+        )
+
+    est = emp(t)
+    g_list = list(g_arr)
+    if 0.005 in g_list and tail_from in g_list:
+        y05 = float(y[g_list.index(0.005)])
+        y10 = float(y[g_list.index(0.01)]) if 0.01 in g_list else 0.0
+        y2 = float(y[g_list.index(tail_from)])
+        if y2 > 0 and y05 > 0 and t > tail_from:
+            slope = min(max(np.log(y05 / y2) / np.log(tail_from / 0.005), 1.5), 3.0)
+            est = max(est, y2 * (tail_from / t) ** slope)
+        elif y2 == 0 and y10 > 0 and y05 > 0 and t > 0.01:
+            slope = min(max(np.log(y05 / y10) / np.log(0.01 / 0.005), 1.5), 3.0)
+            est = max(est, y10 * (0.01 / t) ** slope)
+        elif y2 == 0 and y10 == 0 and y05 > 0 and t > 0.005:
+            est = max(est, y05 * (0.005 / t) ** 2.0)
+    return float(est)
+
+
+def lam_interp(lam_row, t, grid=GRID, tail_from=0.02):
+    """Log-log interpolation of cumulative background lambda(t), bounding sparse bins (<15 expected cohort clones)
+    by a 1/t envelope and extrapolating above tail_from (2% VAF) with a power-law tail."""
+    g_arr = np.array(grid, float)
+    y_row = np.array([lam_row[x] for x in grid], float)
+    return lam_interp_arr(y_row, t, g_arr, tail_from=tail_from)
+
+
+def dilute(lam_df, k, grid=GRID, mol=None):
+    """Background clone rate under k-fold dilution: lambda_k(t) = min(k * lambda_1(k*t), lambda_1(t), mol/t),
+    isotonised across VAF thresholds."""
+    src_grid = list(lam_df.columns)
+    out_grid = list(grid)
+    if k == 1 and out_grid == src_grid:
+        return lam_df.copy()
+    g_arr = np.array(src_grid, float)
+    col_idx = {x: j for j, x in enumerate(src_grid)}
+    lam_vals = lam_df.values
+    n_u = len(lam_df.index)
+    n_g = len(out_grid)
+    out_arr = np.empty((n_u, n_g), dtype=float)
+    m_caps = np.array([float(mol.get(u, np.inf)) if mol is not None else np.inf for u in lam_df.index], dtype=float)
+    for i in range(n_u):
+        y_row = lam_vals[i]
+        m_cap = m_caps[i]
+        for j, t in enumerate(out_grid):
+            val = k * lam_interp_arr(y_row, k * t, g_arr)
+            if k > 1:
+                ref_val = float(y_row[col_idx[t]]) if t in col_idx else lam_interp_arr(y_row, t, g_arr)
+                if ref_val < val:
+                    val = ref_val
+            if np.isfinite(m_cap):
+                cap = m_cap / t
+                if cap < val:
+                    val = cap
+            out_arr[i, j] = val
+    vals = np.maximum.accumulate(out_arr[:, ::-1], axis=1)[:, ::-1]
+    return pd.DataFrame(vals, index=lam_df.index, columns=out_grid)
 
