@@ -1,4 +1,4 @@
-# Normal oral epithelial clone-rate tables, marker tiering, and Japanese swab replication
+# Normal oral epithelial background clone-rate tables, marker-unit tiering, Japanese replication, and swab specificity curves
 import os
 import sys
 sys.path.insert(0, 'scripts/lib')
@@ -8,7 +8,9 @@ import json
 from core import (
     lam_table,
     DX_TOTAL_ORAL,
+    GRID,
     N_ORAL,
+    dilute,
     gene_or_prom_dx,
     platform_unit_prevalence,
     tumour_hit_counts,
@@ -321,10 +323,120 @@ def validate_japanese_cohort():
     v.to_csv('results/yokoyama_gene_validation.tsv', sep='\t')
 
 
+def compute_swab_fp_curves():
+    pd.set_option('display.width', 250)
+    rng = np.random.default_rng(1)
+    n = pd.read_pickle('work/normal_cls.pkl')
+    M = pd.read_pickle('work/cancer_cls.pkl')
+    S = pd.read_pickle('work/cancer_samples.pkl')
+    T = pd.read_csv('results/unit_likelihood_ratios.tsv', sep='\t', index_col=0)
+
+    oralT = sorted(S[(S.cohort == 'TCGA') & S.oral].sid)
+    oralM = sorted(S[(S.cohort == 'MSK') & S.oral].sid)
+    TUt = list(tumour_units(M, oralT))
+    TUm = list(tumour_units(M, oralM))
+    G = GRID
+    L = unit_lambda(n, grid=G)
+    allu = sorted(set(u for us in TUt + TUm for u in us) | set(L.index))
+    L = L.reindex(allu).fillna(0.0)
+    mol = unit_molec(n, allu)
+
+    B = 200
+    Lb = [unit_lambda(n, units=allu, grid=G, boot=rng) for _ in range(B)]
+
+    gene = lambda u: u.split(':')[0]
+    tierA = sorted(T.index[T.tier == 'Tier A'])
+    P = {
+        'TP53 only': [u for u in allu if gene(u) == 'TP53'],
+        'Naive core-7': [u for u in allu if gene(u) in ['TP53', 'CDKN2A', 'PIK3CA', 'HRAS', 'NOTCH1', 'FAT1', 'CASP8']],
+        'Naive all reportable': allu,
+        'Background-aware Tier A': tierA,
+        'Tier A + TP53': tierA + ['TP53:trunc', 'TP53:mis'],
+    }
+    with open('results/panels.json', 'w') as fh:
+        json.dump(P, fh, indent=2)
+
+    # (1) FP vs LoD, swab (k=1) and pooled/rinse (k=5, 10, 20), with bootstrap CI & Negative Binomial dispersion bounds
+    yok_meta = json.load(open('results/yokoyama_summary.json'))
+    r_nb_hi = float(yok_meta['nb_r_covariate_adj'])
+    r_nb_lo = float(yok_meta['nb_r_254_zero_bound'])
+
+    rows = []
+    used_units = sorted(set(sum(P.values(), [])))
+    for k in (1, 5, 10, 20):
+        Lk = dilute(L, k, grid=G, mol=mol)
+        Lbk = [dilute(x.loc[used_units], k, grid=G, mol=mol) for x in Lb] if k != 1 else Lb
+        for nm, us in P.items():
+            for t in G:
+                lam = float(Lk.loc[us, t].sum())
+                bs = [float(x.reindex(us).fillna(0.0)[t].sum()) for x in Lbk]
+                rows.append(dict(
+                    specimen_k=k, panel=nm, LoD=t, lam=lam,
+                    FP=1.0 - np.exp(-lam),
+                    FP_lo=1.0 - np.exp(-np.percentile(bs, 2.5)),
+                    FP_hi=1.0 - np.exp(-np.percentile(bs, 97.5)),
+                    FP_NB_r1p84=1.0 - (1.0 + lam / r_nb_hi) ** (-r_nb_hi),
+                    FP_NB_r0p86=1.0 - (1.0 + lam / r_nb_lo) ** (-r_nb_lo),
+                    FP2hit=1.0 - np.exp(-lam) * (1.0 + lam),
+                ))
+    F = pd.DataFrame(rows)
+    F.to_csv('results/swab_fp_vs_lod.tsv', sep='\t', index=False)
+    for k in (1, 10):
+        print(f'--- FP (95% CI) specimen k={k}')
+        x = F[F.specimen_k == k].assign(v=lambda d: [f'{a:.3f} ({b:.3f}-{c:.3f})' for a, b, c in zip(d.FP, d.FP_lo, d.FP_hi)]).pivot(index='panel', columns='LoD', values='v')
+        print(x.to_string())
+
+    # (2) Single-molecule regime
+    sm = []
+    for nm, us in P.items():
+        m = float(mol.reindex(us).sum())
+        sm.append(dict(
+            panel=nm,
+            mutant_molecules_per_1000GE=1000.0 * m,
+            **{f'P(>=1 mutant molecule | {D} GE)': 1.0 - np.exp(-D * m) for D in (300, 1000, 3000, 10000)},
+        ))
+    SM = pd.DataFrame(sm)
+    SM.to_csv('results/single_molecule_fp.tsv', sep='\t', index=False)
+    print(SM.round(3).to_string())
+
+    # (3) Per-locus minimum mutant molecule calling (>=2 or >=3 duplex/UMI molecules without VAF floor) vs explicit VAF floor (k=1 swab)
+    v_fine = np.geomspace(1e-5, 0.5, 400)
+    L_swab_fine = dilute(L, 1, grid=list(v_fine), mol=mol)
+    Lam_arr = L_swab_fine.to_numpy()
+    dL = np.empty_like(Lam_arr)
+    dL[:, :-1] = np.maximum(Lam_arr[:, :-1] - Lam_arr[:, 1:], 0.0)
+    dL[:, -1] = np.maximum(Lam_arr[:, -1], 0.0)
+    u_idx_map = {u: i for i, u in enumerate(L_swab_fine.index)}
+
+    mf_rows = []
+    for nm in ['Background-aware Tier A', 'TP53 only', 'Naive core-7']:
+        idxs = [u_idx_map[u] for u in P[nm]]
+        fp_vaf_02 = 1.0 - np.exp(-float(L.loc[P[nm], 0.002].sum()))
+        for D_ge in (1000, 3000, 10000):
+            dv = D_ge * v_fine
+            p_call_2 = 1.0 - np.exp(-dv) * (1.0 + dv)
+            p_call_3 = 1.0 - np.exp(-dv) * (1.0 + dv + 0.5 * (dv ** 2))
+            lam_2 = float((dL[idxs] @ p_call_2).sum())
+            lam_3 = float((dL[idxs] @ p_call_3).sum())
+            mf_rows.append(dict(
+                panel=nm,
+                input_GE=D_ge,
+                implied_min_VAF_2mol=2.0 / D_ge,
+                FP_ge2_molecules_no_VAF_floor=1.0 - np.exp(-lam_2),
+                FP_ge3_molecules_no_VAF_floor=1.0 - np.exp(-lam_3),
+                FP_explicit_0p2pct_VAF_floor=fp_vaf_02,
+            ))
+    MF = pd.DataFrame(mf_rows)
+    MF.to_csv('results/molecule_floor_vs_vaf.tsv', sep='\t', index=False)
+    print('\n--- Per-locus mutant molecule floor vs explicit 0.2% VAF floor (swab k=1) ---')
+    print(MF.round(4).to_string(index=False))
+
+
 def main():
     estimate_background_tables()
     assign_marker_tiers()
     validate_japanese_cohort()
+    compute_swab_fp_curves()
 
 
 if __name__ == '__main__':
