@@ -1,4 +1,4 @@
-"""Core marker-unit classification, inverse-depth clone-rate estimation, and specimen dilution."""
+"""Core marker-unit classification, inverse-depth clone-rate estimation, specimen dilution, and VAF gate allocation."""
 import os
 import struct
 import numpy as np
@@ -465,3 +465,67 @@ def dilute(lam_df, k, grid=GRID, mol=None):
     vals = np.maximum.accumulate(out_arr[:, ::-1], axis=1)[:, ::-1]
     return pd.DataFrame(vals, index=lam_df.index, columns=out_grid)
 
+
+class Signal:
+    """Lognormal salivary tumour shedding model f ~ Lognormal(ln(median), sigma)."""
+
+    def __init__(self, median, sigma):
+        self.mu = np.log(median)
+        self.s = sigma
+
+    def S(self, t):
+        return float(1.0 - stats.norm.cdf((np.log(t) - self.mu) / self.s)) if np.isfinite(t) else 0.0
+
+
+def evaluate(tau, lam_df, tu_list, sig):
+    """Evaluate per-unit threshold dictionary tau -> (tumour_sens, FP, lambda, pos_cancer, youden_J)."""
+    lam = sum(float(lam_df.loc[u, t]) for u, t in tau.items() if u in lam_df.index and np.isfinite(t))
+    sens = float(np.mean([sig.S(min([tau.get(u, np.inf) for u in us], default=np.inf)) for us in tu_list]))
+    fp = float(1.0 - np.exp(-lam))
+    pos_cancer = float(1.0 - (1.0 - sens) * (1.0 - fp))
+    youden_j = float(sens * (1.0 - fp))
+    return sens, fp, lam, pos_cancer, youden_j
+
+
+def optimise(lam_df, tu_list, sig, lod, fp_max, grid=GRID):
+    """Greedy marginal sensitivity-per-background-cost allocator under healthy false-positive budget fp_max."""
+    grid = [g for g in grid if g >= lod]
+    units = sorted(set(u for us in tu_list for u in us) & set(lam_df.index))
+    tau = {}
+    n_tu = len(tu_list)
+    cur = np.full(n_tu, np.inf)
+    scur = np.zeros(n_tu)
+    lam = 0.0
+    lam_max = -np.log(1.0 - fp_max)
+    smap = {t: sig.S(t) for t in grid}
+    idx = {u: np.array([u in us for us in tu_list], dtype=bool) for u in units}
+    while True:
+        best = None
+        for u in units:
+            tcur = tau.get(u, np.inf)
+            l_cur = float(lam_df.loc[u, tcur]) if np.isfinite(tcur) else 0.0
+            iu = idx[u]
+            for t in grid:
+                if t >= tcur:
+                    continue
+                dl = float(lam_df.loc[u, t]) - l_cur
+                if lam + dl > lam_max:
+                    continue
+                mask = iu & (t < cur)
+                if not mask.any():
+                    continue
+                ds = float((smap[t] - scur[mask]).sum()) / n_tu
+                if ds <= 1e-9:
+                    continue
+                score = ds / (dl + 1e-5)
+                if best is None or score > best[0]:
+                    best = (score, u, t, dl, ds)
+        if best is None:
+            break
+        _, u, t, dl, ds = best
+        tau[u] = t
+        lam += dl
+        mask = idx[u] & (t < cur)
+        cur[mask] = t
+        scur[mask] = smap[t]
+    return tau
