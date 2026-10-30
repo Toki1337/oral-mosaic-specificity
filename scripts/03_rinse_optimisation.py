@@ -1,9 +1,10 @@
-# Whole-mouth oral-rinse dilution frontier, greedy threshold allocation, and single-locus MRD risk
+# Whole-mouth oral-rinse dilution frontier, threshold optimisation, MILP check, and single-locus MRD coincidence
 import sys
 sys.path.insert(0, 'scripts/lib')
 import numpy as np
 import pandas as pd
 import json
+from scipy import optimize
 from core import (
     DX_TOTAL_ORAL,
     GRID,
@@ -88,6 +89,88 @@ def optimise_rinse_thresholds():
             print(x.to_string())
     print({k: v for k, v in taus.items() if k in ('30|0.0002|0.05', '30|0.0005|0.01')})
 
+
+    # Mixed-integer linear programming (MILP) optimality check for discrete threshold allocation
+    def solve_exact_milp(L_opt_sub, TU_train, sig_obj, lod_floor, fp_budget, grid):
+        gates = [g for g in grid if g >= lod_floor]
+        U_cand = list(L_opt_sub.index)
+        nU, nG, nP = len(U_cand), len(gates), len(TU_train)
+        S_vals = [sig_obj.S(g) for g in gates]
+        w_g = [S_vals[g] - (S_vals[g + 1] if g + 1 < nG else 0.0) for g in range(nG)]
+        lam_budget = -np.log(1.0 - fp_budget)
+        n_vars = nU * nG + nP * nG
+        c = np.zeros(n_vars)
+        for p_i in range(nP):
+            for g_i in range(nG):
+                c[nU * nG + p_i * nG + g_i] = -w_g[g_i] / nP
+        integrality = np.zeros(n_vars)
+        integrality[: nU * nG] = 1
+        A_rows, b_ub = [], []
+        for u_i in range(nU):
+            r = np.zeros(n_vars)
+            r[u_i * nG : (u_i + 1) * nG] = 1.0
+            A_rows.append(r)
+            b_ub.append(1.0)
+        r_b = np.zeros(n_vars)
+        for u_i, u in enumerate(U_cand):
+            for g_i, g_val in enumerate(gates):
+                r_b[u_i * nG + g_i] = float(L_opt_sub.loc[u, g_val])
+        A_rows.append(r_b)
+        b_ub.append(lam_budget)
+        u_map = {u: i for i, u in enumerate(U_cand)}
+        for p_i, us in enumerate(TU_train):
+            p_u_idx = [u_map[u] for u in us if u in u_map]
+            for g_i in range(nG):
+                r = np.zeros(n_vars)
+                r[nU * nG + p_i * nG + g_i] = 1.0
+                for u_i in p_u_idx:
+                    for h_i in range(g_i + 1):
+                        r[u_i * nG + h_i] = -1.0
+                A_rows.append(r)
+                b_ub.append(0.0)
+        res = optimize.milp(
+            c=c,
+            integrality=integrality,
+            bounds=optimize.Bounds(np.zeros(n_vars), np.ones(n_vars)),
+            constraints=optimize.LinearConstraint(np.array(A_rows), -np.inf, np.array(b_ub)),
+        )
+        x_sol = res.x[: nU * nG].reshape(nU, nG)
+        tau_sol = {}
+        for u_i, u in enumerate(U_cand):
+            sel = np.where(x_sol[u_i] > 0.5)[0]
+            if len(sel) == 1:
+                tau_sol[u] = gates[sel[0]]
+        return tau_sol
+
+
+    Lk30 = rinse_L(30)
+    Lk30_raw = Lk30 - 0.5 / N_ORAL
+    milp_rows = []
+    for train_lbl, cand_u, TU_tr in [('Trained MSK', cand_M, TUm), ('Trained TCGA (IMPACT468)', cand_T, TUt)]:
+        for fp_b in (0.01, 0.05):
+            tau_g = optimise(Lk30.loc[cand_u], TU_tr, sig, 0.0002, fp_b, grid=RG)
+            tau_m = solve_exact_milp(Lk30.loc[cand_u], TU_tr, sig, 0.0002, fp_b, grid=RG)
+            sg_M, fpg, _, _, jg_M = evaluate(tau_g, Lk30_raw, TUm, sig)
+            sg_T, _, _, _, jg_T = evaluate(tau_g, Lk30_raw, TUt, sig)
+            sm_M, fpm, _, _, jm_M = evaluate(tau_m, Lk30_raw, TUm, sig)
+            sm_T, _, _, _, jm_T = evaluate(tau_m, Lk30_raw, TUt, sig)
+            tr_gap = (sm_M - sg_M) if 'MSK' in train_lbl else (sm_T - sg_T)
+            milp_rows.append(dict(
+                training_cohort=train_lbl,
+                FP_budget=fp_b,
+                greedy_FP=fpg,
+                greedy_sens_MSK=sg_M,
+                greedy_sens_TCGA=sg_T,
+                exact_MILP_FP=fpm,
+                exact_MILP_sens_MSK=sm_M,
+                exact_MILP_sens_TCGA=sm_T,
+                training_optimality_gap=max(0.0, tr_gap),
+                identical_thresholds=(tau_g == tau_m),
+            ))
+    milp_df = pd.DataFrame(milp_rows)
+    milp_df.to_csv('results/rinse_milp_check.tsv', sep='\t', index=False)
+    print('\n--- MILP threshold verification (k=30, LoD=0.02%) ---')
+    print(milp_df.round(5).to_string(index=False))
 
 
 def compute_single_locus_mrd_risk():
