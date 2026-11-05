@@ -1,4 +1,4 @@
-# Normal-epithelium vs OSCC selection (dNdScv), ClinVar TP53 selection, and Bayesian LLR classifier
+# Normal-epithelium vs OSCC selection, ClinVar TP53 selection, Bayesian LLR, and hyperparameter checks
 import sys
 sys.path.insert(0, 'scripts/lib')
 import json
@@ -635,6 +635,123 @@ def run_selection_and_bayesian_llr():
     llr_sum.to_csv('results/bayesian_llr_summary.tsv', sep='\t', index=False)
     print('\n--- Continuous Bayesian composite LLR summary ---')
     print(llr_sum.round(4).to_string(index=False))
+
+    # Export unit-level continuous Bayesian LLR weight lookup table
+    p_atlas = np.maximum(unit_lr_df['prev'].fillna(0.0).to_numpy(), 0.002)
+    cand_atlas_mask = (
+        (unit_lr_df['prev'].fillna(0.0).to_numpy() >= 0.015)
+        | (prev_df['prev_TCGA'].fillna(0.0).to_numpy() >= 0.015)
+        | (prev_df['prev_MSK'].fillna(0.0).to_numpy() >= 0.015)
+        | (unit_lr_df['tier'].to_numpy() == 'Tier A')
+    )
+    ratio_atlas = np.where(cand_atlas_mask[:, None], (p_atlas[:, None] * p_tum_bin[None, :]) / d_lam_sm, 0.0)
+    ctx_atlas = _shared_ctx_bf(M_rep_all, n_rep_all, prior_w=8.0)
+
+    vaf_lookup_pts = [
+        (0.0002, '0p02pct'),
+        (0.0005, '0p05pct'),
+        (0.0010, '0p10pct'),
+        (0.0020, '0p20pct'),
+        (0.0050, '0p50pct'),
+        (0.0100, '1p00pct'),
+        (0.0200, '2p00pct'),
+    ]
+    vaf_lookup_bins = {
+        lbl_v: int(np.clip(np.searchsorted(v_grid, vv, side='right') - 1, 0, len(v_grid) - 1))
+        for vv, lbl_v in vaf_lookup_pts
+    }
+
+    tier_rank = {'Tier A': 0, 'Tier B': 1, 'Tier C': 2}
+    unit_llr_rows = []
+    for i_u, u in enumerate(allu):
+        in_msk = bool(cand_M_mask[i_u])
+        in_atl = bool(cand_atlas_mask[i_u])
+        if not (in_msk or in_atl):
+            continue
+        g_u = u.split(':')[0]
+        tr_u = str(unit_lr_df.loc[u, 'tier'])
+        row_l = dict(
+            unit=u,
+            tier=tr_u,
+            in_locked_MSK='Yes' if in_msk else 'No',
+            in_atlas_combined='Yes' if in_atl else 'No',
+            p_u_locked_MSK=float(p_M[i_u]) if in_msk else 0.0,
+            p_u_atlas_combined=float(p_atlas[i_u]) if in_atl else 0.0,
+            BF_ctx_APOBEC=float(ctx_atlas.get((g_u, 'APOBEC (TCW>T/G)'), 1.0)),
+            BF_ctx_CpG=float(ctx_atlas.get((g_u, 'Aging CpG>TpG (NCG>T)'), 1.0)),
+            BF_ctx_CtoA=float(ctx_atlas.get((g_u, 'C>A transversion'), 1.0)),
+            BF_ctx_OtherSNV=float(ctx_atlas.get((g_u, 'Other SNV'), 1.0)),
+            BF_ctx_Indel=float(ctx_atlas.get((g_u, 'Indel_or_MNV'), 1.0)),
+            msk_base_LLR_0p10pct=float(np.log1p(ratio_M[i_u, vaf_lookup_bins['0p10pct']])) if in_msk else 0.0,
+            msk_base_LLR_0p50pct=float(np.log1p(ratio_M[i_u, vaf_lookup_bins['0p50pct']])) if in_msk else 0.0,
+        )
+        for _, lbl_v in vaf_lookup_pts:
+            row_l[f'atlas_base_LLR_{lbl_v}'] = float(np.log1p(ratio_atlas[i_u, vaf_lookup_bins[lbl_v]])) if in_atl else 0.0
+        row_l['_sort_tier'] = tier_rank.get(tr_u, 9)
+        row_l['_sort_prev'] = -float(unit_lr_df.loc[u, 'prev'])
+        unit_llr_rows.append(row_l)
+
+    unit_llr_df = pd.DataFrame(unit_llr_rows).sort_values(['_sort_tier', '_sort_prev', 'unit']).drop(columns=['_sort_tier', '_sort_prev'])
+    unit_llr_df.to_csv('results/unit_llr_weights.tsv', sep='\t', index=False)
+    print(f'\n--- Unit-level Bayesian LLR weights ({len(unit_llr_df)} units) ---')
+    print(unit_llr_df[['unit', 'tier', 'in_locked_MSK', 'in_atlas_combined', 'p_u_atlas_combined', 'atlas_base_LLR_0p10pct', 'atlas_base_LLR_0p50pct']].head(12).round(4).to_string(index=False))
+
+    # Export hyperparameter and Monte Carlo seed sensitivity checks
+    hp_specs = [
+        ('Locked MSK baseline (c=0.65, alpha=1.5, prev>=1.5%, alpha0=8, clip [0.70,2.34], seed=2026)', 0.65, 1.5, 0.015, 8.0, (0.70, 2.34), 2026),
+        ('Lower tail smoothing constant (c = 0.25)', 0.25, 1.5, 0.015, 8.0, (0.70, 2.34), 2026),
+        ('Matched discrete smoothing constant (c = 0.50)', 0.50, 1.5, 0.015, 8.0, (0.70, 2.34), 2026),
+        ('Higher tail smoothing constant (c = 1.00)', 1.00, 1.5, 0.015, 8.0, (0.70, 2.34), 2026),
+        ('Shallower tail decay exponent (alpha = 1.0)', 0.65, 1.0, 0.015, 8.0, (0.70, 2.34), 2026),
+        ('Steeper tail decay exponent (alpha = 2.0)', 0.65, 2.0, 0.015, 8.0, (0.70, 2.34), 2026),
+        ('Broader MSK candidate prevalence cutoff (prev >= 1.0%)', 0.65, 1.5, 0.010, 8.0, (0.70, 2.34), 2026),
+        ('Matched discrete candidate prevalence cutoff (prev >= 2.0%)', 0.65, 1.5, 0.020, 8.0, (0.70, 2.34), 2026),
+        ('Lighter context Dirichlet prior shrinkage (alpha0 = 4)', 0.65, 1.5, 0.015, 4.0, (0.70, 2.34), 2026),
+        ('Heavier context Dirichlet prior shrinkage (alpha0 = 16)', 0.65, 1.5, 0.015, 16.0, (0.70, 2.34), 2026),
+        ('Unclipped empirical Bayes context ratio (no [0.70, 2.34] cap)', 0.65, 1.5, 0.015, 8.0, None, 2026),
+        ('Independent Monte Carlo calibration seed (seed = 42)', 0.65, 1.5, 0.015, 8.0, (0.70, 2.34), 42),
+        ('Independent Monte Carlo calibration seed (seed = 101)', 0.65, 1.5, 0.015, 8.0, (0.70, 2.34), 101),
+    ]
+    llr_hp_rows = []
+    for hp_lbl, c_sm, a_exp, prev_cut, m0_w, cl_b, sd_hp in hp_specs:
+        ps_hp = (c_sm / N_ORAL) * (lod / v_grid) ** a_exp
+        Lam_hp = L_fine.to_numpy() + ps_hp[None, :]
+        d_hp = np.empty_like(Lam_hp)
+        d_hp[:, :-1] = np.maximum(Lam_hp[:, :-1] - Lam_hp[:, 1:], 1e-10)
+        d_hp[:, -1] = np.maximum(Lam_hp[:, -1], 1e-10)
+        mask_hp = prev_df['prev_MSK'].fillna(0.0).to_numpy() >= prev_cut
+        rat_hp = np.where(mask_hp[:, None], (p_M[:, None] * p_tum_bin[None, :]) / d_hp, 0.0)
+        ctx_hp = build_context_bf(set(oralM), prior_w=m0_w, clip_bounds=cl_b)
+        rng_hp = np.random.default_rng(sd_hp)
+        nt_hp = simulate_null_scores(rat_hp, d_hp, ctx_hp, rng_hp, n_mc=200000, use_ctx=True)
+        ne_hp = simulate_null_scores(rat_hp, d_lam_true, ctx_hp, rng_hp, n_mc=200000, use_ctx=True)
+        scM_hp, _ = eval_cancer_scores(oralM, rat_hp, ctx_hp, sig_std, use_ctx=True)
+        scT_hp, _ = eval_cancer_scores(oralT, rat_hp, ctx_hp, sig_std, use_ctx=True)
+        th1_hp = float(np.quantile(nt_hp, 0.99))
+        th5_hp = float(np.quantile(nt_hp, 0.95))
+        fp1_hp = float((ne_hp > th1_hp).mean())
+        fp5_hp = float((ne_hp > th5_hp).mean())
+        sM1_hp = sens_at_thr(scM_hp, pz_std, th1_hp)
+        sT1_hp = sens_at_thr(scT_hp, pz_std, th1_hp)
+        sM5_hp = sens_at_thr(scM_hp, pz_std, th5_hp)
+        sT5_hp = sens_at_thr(scT_hp, pz_std, th5_hp)
+        dg1_hp, _, _, p1_hp = paired_holdout_stats((scT_hp > th1_hp).astype(float) @ pz_std, p_disc1_T)
+        llr_hp_rows.append(dict(
+            perturbation=hp_lbl,
+            n_active_MSK_units=int(mask_hp.sum()),
+            FP_at_1pct_budget=fp1_hp,
+            sens_MSK_FP1pct=sM1_hp,
+            sens_TCGA_FP1pct=sT1_hp,
+            paired_gain_vs_discrete_TCGA_FP1pct=dg1_hp,
+            paired_wilcoxon_P_TCGA_FP1pct=p1_hp,
+            FP_at_5pct_budget=fp5_hp,
+            sens_MSK_FP5pct=sM5_hp,
+            sens_TCGA_FP5pct=sT5_hp,
+        ))
+    llr_hp_df = pd.DataFrame(llr_hp_rows)
+    llr_hp_df.to_csv('results/llr_hyperparameter_sensitivity.tsv', sep='\t', index=False)
+    print('\n--- Bayesian LLR hyperparameter and seed sensitivity ---')
+    print(llr_hp_df.round(4).to_string(index=False))
 
 
 if __name__ == '__main__':
