@@ -1,4 +1,4 @@
-# Normal-epithelium vs OSCC selection, ClinVar TP53 selection, Bayesian LLR, and hyperparameter checks
+# Normal-epithelium vs OSCC selection (dNdScv), ClinVar TP53 site selection, trinucleotide context, and continuous Bayesian LLR
 import sys
 sys.path.insert(0, 'scripts/lib')
 import json
@@ -444,6 +444,11 @@ def run_selection_and_bayesian_llr():
     pauc_core7_M = calc_pauc_05(llr_roc[llr_roc.method == 'Naive core-7 (uniform gate)'], 'sens_MSK')
     pauc_core7_T = calc_pauc_05(llr_roc[llr_roc.method == 'Naive core-7 (uniform gate)'], 'sens_TCGA')
 
+    # Multimodal arm-level lcWGS CNA parameters (Poell et al. 2023; Muijlwijk et al. 2024)
+    cna_prevalence = 0.78
+    cna_lod = 0.005  # tumour DNA fraction TF = 2 * f >= 0.5% (heterozygous VAF f >= 0.25%)
+    cna_fp = 0.005
+
     tau_disc1 = optimise(L_r_std_opt.loc[cand_M_std], TUm, sig_std, lod, 0.01, grid=RG_std)
     tau_disc5 = optimise(L_r_std_opt.loc[cand_M_std], TUm, sig_std, lod, 0.05, grid=RG_std)
     _, fp_disc1, _, _, _ = evaluate(tau_disc1, L_r_std, TUm, sig_std)
@@ -614,6 +619,54 @@ def run_selection_and_bayesian_llr():
             pAUC5_MSK=np.nan, pAUC5_TCGA=np.nan,
             paired_gain_vs_discrete_TCGA=dg_mx, paired_gain_95CI_lo_TCGA=lo_mx,
             paired_gain_95CI_hi_TCGA=hi_mx, paired_wilcoxon_P_TCGA=p_mx,
+        ))
+
+    # Multimodal integration: Bayesian LLR (calibrated at FP <= 4.5%) OR paired arm-level CNA (lcWGS TF = 2*f >= 0.5%, FP=0.5%) -> combined FP <= 5%
+    thr_4p5 = float(np.quantile(null_train_M, 1.0 - 0.045))
+    fp_snv_4p5 = float((null_true_M > thr_4p5).mean())
+    fp_multimodal = 1.0 - (1.0 - fp_snv_4p5) * (1.0 - cna_fp)
+    f_z = np.exp(sig_std.mu + sig_std.s * np.linspace(-4.5, 4.5, 1601))
+    cna_det_z = (2.0 * f_z >= cna_lod).astype(float) * cna_prevalence
+    mm_vec_M = (1.0 - (1.0 - (sc_M_on_M > thr_4p5).astype(float)) * (1.0 - cna_det_z[None, :])) @ pz_std
+    mm_vec_T = (1.0 - (1.0 - (sc_M_on_T > thr_4p5).astype(float)) * (1.0 - cna_det_z[None, :])) @ pz_std
+    s_multi_M = float(mm_vec_M.mean())
+    s_multi_T = float(mm_vec_T.mean())
+    dg_mm, lo_mm, hi_mm, p_mm = paired_holdout_stats(mm_vec_T, p_disc5_T)
+    sum_rows.append(dict(
+        model='Multimodal Bayesian LLR + paired lcWGS CNA (total FP <= 5%, trained MSK)',
+        FP=fp_multimodal, sens_MSK=s_multi_M, youdenJ_MSK=s_multi_M * (1 - fp_multimodal),
+        sens_TCGA=s_multi_T, youdenJ_TCGA=s_multi_T * (1 - fp_multimodal),
+        pos_cancer_convolved_MSK=s_multi_M + fp_multimodal * (1 - s_multi_M),
+        youdenJ_convolved_MSK=s_multi_M * (1 - fp_multimodal),
+        pos_cancer_convolved_TCGA=s_multi_T + fp_multimodal * (1 - s_multi_T),
+        youdenJ_convolved_TCGA=s_multi_T * (1 - fp_multimodal),
+        pAUC5_MSK=np.nan, pAUC5_TCGA=np.nan,
+        paired_gain_vs_discrete_TCGA=dg_mm, paired_gain_95CI_lo_TCGA=lo_mm,
+        paired_gain_95CI_hi_TCGA=hi_mm, paired_wilcoxon_P_TCGA=p_mm,
+    ))
+
+    # Shallow lcWGS CNA analytical tumour-fraction LoD sensitivity sweep (TF = 2*f >= 1.0%, 2.5%, 5.0%)
+    for tf_lod, tf_desc in [
+        (0.010, 'CNA LoD TF >= 1.0%'),
+        (0.025, 'CNA LoD TF >= 2.5%, Poell shallow lcWGS limit'),
+        (0.050, 'CNA LoD TF >= 5.0%, standard ichorCNA limit'),
+    ]:
+        cna_det_tf = (2.0 * f_z >= tf_lod).astype(float) * cna_prevalence
+        mm_tf_M = (1.0 - (1.0 - (sc_M_on_M > thr_4p5).astype(float)) * (1.0 - cna_det_tf[None, :])) @ pz_std
+        mm_tf_T = (1.0 - (1.0 - (sc_M_on_T > thr_4p5).astype(float)) * (1.0 - cna_det_tf[None, :])) @ pz_std
+        s_tf_M, s_tf_T = float(mm_tf_M.mean()), float(mm_tf_T.mean())
+        dg_tf, lo_tf, hi_tf, p_tf = paired_holdout_stats(mm_tf_T, p_disc5_T)
+        sum_rows.append(dict(
+            model=f'Multimodal Bayesian LLR + lcWGS CNA sensitivity ({tf_desc}; total FP <= 5%, trained MSK)',
+            FP=fp_multimodal, sens_MSK=s_tf_M, youdenJ_MSK=s_tf_M * (1 - fp_multimodal),
+            sens_TCGA=s_tf_T, youdenJ_TCGA=s_tf_T * (1 - fp_multimodal),
+            pos_cancer_convolved_MSK=s_tf_M + fp_multimodal * (1 - s_tf_M),
+            youdenJ_convolved_MSK=s_tf_M * (1 - fp_multimodal),
+            pos_cancer_convolved_TCGA=s_tf_T + fp_multimodal * (1 - s_tf_T),
+            youdenJ_convolved_TCGA=s_tf_T * (1 - fp_multimodal),
+            pAUC5_MSK=np.nan, pAUC5_TCGA=np.nan,
+            paired_gain_vs_discrete_TCGA=dg_tf, paired_gain_95CI_lo_TCGA=lo_tf,
+            paired_gain_95CI_hi_TCGA=hi_tf, paired_wilcoxon_P_TCGA=p_tf,
         ))
 
     for ref_lbl, pm, pt in [
