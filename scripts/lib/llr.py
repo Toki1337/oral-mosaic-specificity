@@ -155,15 +155,17 @@ def simulate_null_llr(
     n_mc=200000,
     use_ctx=True,
     agg_mode='sum',
+    r_gamma=None,
 ):
-    """Monte Carlo Poisson null oral-rinse T_LLR simulator."""
+    """Monte Carlo Poisson / gamma-Poisson shared-frailty null oral-rinse T_LLR simulator."""
     scores = np.zeros(n_mc, dtype=float)
     tot_u = d_lam_mat.sum(axis=1)
+    eta = None if r_gamma is None else rng.gamma(shape=r_gamma, scale=1.0 / r_gamma, size=n_mc)
     for i_u, u in enumerate(units):
         lu = float(tot_u[i_u])
         if lu <= 1e-12 or ratio_ub[i_u].max() <= 0:
             continue
-        cnts = rng.poisson(lu, size=n_mc)
+        cnts = rng.poisson(lu, size=n_mc) if eta is None else rng.poisson(lu * eta)
         total_draws = int(cnts.sum())
         if total_draws == 0:
             continue

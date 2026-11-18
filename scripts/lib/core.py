@@ -7,6 +7,7 @@ from scipy import stats
 
 N_ORAL = 1042
 DX_TOTAL_ORAL = 693208.0
+DX_TOTAL_BLOOD = 250947.0
 DX_MEAN_ORAL = DX_TOTAL_ORAL / N_ORAL
 GRID = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05]
 TRUNC = ['Nonsense', 'Frameshift', 'Essential_Splice']
