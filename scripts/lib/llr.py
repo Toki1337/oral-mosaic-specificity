@@ -156,14 +156,20 @@ def simulate_null_llr(
     use_ctx=True,
     agg_mode='sum',
     r_gamma=None,
+    patch1_units=None,
+    k_eff=30,
 ):
     """Monte Carlo Poisson / gamma-Poisson shared-frailty null oral-rinse T_LLR simulator."""
     scores = np.zeros(n_mc, dtype=float)
+    track_patch1 = patch1_units is not None
+    p1_ta = np.zeros(n_mc, dtype=float) if track_patch1 else None
     tot_u = d_lam_mat.sum(axis=1)
     eta = None if r_gamma is None else rng.gamma(shape=r_gamma, scale=1.0 / r_gamma, size=n_mc)
+
     for i_u, u in enumerate(units):
         lu = float(tot_u[i_u])
-        if lu <= 1e-12 or ratio_ub[i_u].max() <= 0:
+        is_ta = track_patch1 and (u in patch1_units)
+        if lu <= 1e-12 or ((not is_ta) and ratio_ub[i_u].max() <= 0):
             continue
         cnts = rng.poisson(lu, size=n_mc) if eta is None else rng.poisson(lu * eta)
         total_draws = int(cnts.sum())
@@ -171,14 +177,19 @@ def simulate_null_llr(
             continue
         person_ids = np.repeat(np.arange(n_mc), cnts)
         bins = rng.choice(len(v_grid), size=total_draws, p=d_lam_mat[i_u] / lu)
-        r_vals = ratio_ub[i_u, bins].copy()
-        if use_ctx and u in norm_tri_probs:
-            g_nm = u.split(':')[0]
-            t_keys, t_ps = norm_tri_probs[u]
-            t_bfs = np.array([ctx_bf.get((g_nm, mut_motif_group(tk)), 1.0) for tk in t_keys])
-            r_vals = r_vals * rng.choice(t_bfs, size=total_draws, p=t_ps)
-        if agg_mode == 'max':
-            np.maximum.at(scores, person_ids, np.log1p(r_vals))
-        else:
-            np.add.at(scores, person_ids, np.log1p(r_vals))
-    return scores
+        if is_ta:
+            in_p1 = rng.random(total_draws) < (1.0 / float(k_eff))
+            if in_p1.any():
+                np.maximum.at(p1_ta, person_ids[in_p1], float(k_eff) * v_grid[bins[in_p1]])
+        if ratio_ub[i_u].max() > 0:
+            r_vals = ratio_ub[i_u, bins].copy()
+            if use_ctx and u in norm_tri_probs:
+                g_nm = u.split(':')[0]
+                t_keys, t_ps = norm_tri_probs[u]
+                t_bfs = np.array([ctx_bf.get((g_nm, mut_motif_group(tk)), 1.0) for tk in t_keys])
+                r_vals = r_vals * rng.choice(t_bfs, size=total_draws, p=t_ps)
+            if agg_mode == 'max':
+                np.maximum.at(scores, person_ids, np.log1p(r_vals))
+            else:
+                np.add.at(scores, person_ids, np.log1p(r_vals))
+    return (scores, p1_ta) if track_patch1 else scores

@@ -1,9 +1,11 @@
-# Shared-frailty calibration, cross-ancestry selection, and peripheral-blood CH saliva admixture
+# Shared-frailty calibration, blood CH burden, external CNA-quiet validation, DCA, and two-step triage
+import os
 import sys
 sys.path.insert(0, 'scripts/lib')
 import json
 import numpy as np
 import pandas as pd
+from annot import Annot
 from llr import (
     build_context_bf as _shared_ctx_bf,
     build_llr_vaf_grid,
@@ -19,6 +21,7 @@ from core import (
     GRID,
     N_ORAL,
     Signal,
+    classify,
     dilute,
     evaluate,
     optimise,
@@ -356,6 +359,458 @@ def run_clinical_translation_and_ch():
     print(f'6-gene coding Tier A blood burden: {mu_blood_ta6_rep:.3f} reportable / 1,000 blood GE ({mu_blood_ch5_rep/mu_blood_ta6_rep:.0f}-fold lower; all 6 q >= {ta6_df.blood_qglobalpos.min():.2f})')
     print(f'TP53 reportable density: oral {mu_oral_tp53:.2f} vs blood {mu_blood_tp53:.3f} / 1,000 GE ({mu_oral_tp53/mu_blood_tp53:.1f}-fold lower in blood)')
     print(admix_df.round(4).to_string(index=False))
+
+    # ---------- External TERTp/CNA-quiet cohorts and AJCC stage validation (Muijlwijk 2024, Barthel 2017) ----------
+    A_ann = Annot()
+    TERT_POS = {1295228: 'C228T', 1295250: 'C250T', 1295242: 'CC242TT', 1295243: 'CC243TT'}
+
+    mu_path = 'data/ext_cohorts/muijlwijk2024_MOESM4.xlsx'
+    s1_tcga_cna = pd.read_excel(mu_path, sheet_name='1. TCGA cohort', header=2)
+    s2_oc = pd.read_excel(mu_path, sheet_name='2. OCSCC cohort')
+    s3_var = pd.read_excel(mu_path, sheet_name='3. List of all somatic variants')
+
+    s2_screened = s2_oc[s2_oc['Final_classification'].isin(['CNA_other', 'CNA_quiet'])].copy()
+    s2_seq144 = s2_screened[s2_screened['TERT_mut'].isin(['Mutated', 'WT'])].copy()
+    s2_seq144['sid'] = 'MUIJ_' + s2_seq144['Sample'].astype(str)
+
+    # Annotate VCF-anchored somatic calls in Sheet 3
+    out_ann = []
+    for ch, pos, ref, alt in zip(s3_var['CHROM'].astype(str).str.replace('chr', ''), s3_var['POS'], s3_var['REF'], s3_var['ALT']):
+        ref = '' if (ref in ('-', None) or pd.isna(ref)) else str(ref)
+        alt = '' if (alt in ('-', None) or pd.isna(alt)) else str(alt)
+        pos = int(pos)
+        if ch == '5' and pos in TERT_POS and ref[:1] == 'G' and alt[:1] == 'A':
+            out_ann.append(('TERT', 'Promoter_hotspot', TERT_POS[pos], None))
+        elif len(ref) == 1 and len(alt) == 1:
+            out_ann.append(A_ann.snv(ch, pos, ref, alt))
+        elif len(ref) == len(alt) and len(ref) > 1:
+            out_ann.append(A_ann.mnv(ch, pos, ref, alt))
+        else:
+            out_ann.append(A_ann.indel(ch, pos, ref, alt))
+
+    df_mu = s3_var.copy()
+    df_mu[['gene', 'impact', 'aa', 'codon']] = pd.DataFrame(out_ann, index=df_mu.index)
+    df_mu['gene'] = df_mu['gene'].replace({'CDKN2A.p16INK4a': 'CDKN2A', 'CDKN2A.p14arf': 'CDKN2A_ARF'})
+    df_mu = df_mu[df_mu['gene'].notna()].copy()
+    df_mu['sid'] = 'MUIJ_' + df_mu['Sample'].astype(str)
+    df_mu['ref'] = df_mu['REF'].astype(str)
+    df_mu['alt'] = df_mu['ALT'].astype(str)
+    df_mu['pos'] = df_mu['POS'].astype(int)
+    df_mu_cls = classify(df_mu, gcol='gene')
+    mu_rep = df_mu_cls[df_mu_cls['sid'].isin(s2_seq144['sid']) & df_mu_cls['reportable']].copy()
+    mu_rep['tri_key'] = [resolve_cancer_tri(r) for _, r in mu_rep.iterrows()]
+
+    # Barthel 2017 TCGA-HNSC WGS Oral Cavity (n = 32)
+    barthel_csv = 'data/ext_cohorts/barthel2017_tcga_hnsc_tertp_calls.csv'
+    if os.path.exists(barthel_csv):
+        bdf = pd.read_csv(barthel_csv)
+    else:
+        bdf_raw = pd.read_excel('data/ext_cohorts/barthel2017_Suppl_Table1.xlsx')
+        bdf = bdf_raw[bdf_raw['cancer_type'] == 'HNSC'].rename(columns={'sample_id': 'patient'})
+    bdf['pid'] = bdf['patient'].astype(str).str[:12]
+    oralT_df = S[(S.cohort == 'TCGA') & S.oral].copy()
+    m_barthel = oralT_df.merge(bdf, on='pid')
+    wgs_sids = sorted(m_barthel['sid'])
+    extra_tert = []
+    for _, rb in m_barthel[m_barthel['TERTpmut'] == 'Mutant'].iterrows():
+        pos_t = 1295250 if rb['site_mut'] == 'C250T' else 1295228
+        extra_tert.append(dict(
+            sid=rb['sid'], gene='TERT', unit='TERT:promoter', impact='Promoter_hotspot',
+            pos=pos_t, ref='G', alt='A', reportable=True, tri_key=str(tert_tri_map.get(pos_t, 'CCC>T')),
+        ))
+    M_wgs_exome = M_rep_all[M_rep_all.sid.isin(wgs_sids)].copy()
+    M_wgs_full = pd.concat([M_wgs_exome, pd.DataFrame(extra_tert)], ignore_index=True)
+
+    # Per-patient TCGA CNA classification (Muijlwijk 2024 Sheet 1: n=284 HPV-negative TCGA oral cancers)
+    ot_cna = oralT_df.merge(s1_tcga_cna[['Patient ID', 'CNA-classification']], left_on='pid', right_on='Patient ID')
+    tcga_cna_map = {r['sid']: (1.0 if r['CNA-classification'] == 'CNA-other' else 0.0) for _, r in ot_cna.iterrows()}
+    mu_cna_map = {r['sid']: (1.0 if r['Final_classification'] == 'CNA_other' else 0.0) for _, r in s2_seq144.iterrows()}
+
+    # Clinical AJCC Staging in TCGA (data/tcga_hnsc/clinical.tsv)
+    cl = pd.read_csv('data/tcga_hnsc/clinical.tsv', sep='\t', low_memory=False)
+    cl_o = cl[cl['sample'].isin(oralT)].copy()
+
+
+    def norm_stage(s):
+        if pd.isna(s):
+            return None
+        s = str(s).strip()
+        if s == 'Stage I':
+            return 'Stage I'
+        if s == 'Stage II':
+            return 'Stage II'
+        if s == 'Stage III':
+            return 'Stage III'
+        if s.startswith('Stage IV'):
+            return 'Stage IV'
+        return None
+
+
+    def norm_T(t):
+        if pd.isna(t):
+            return None
+        t = str(t).strip()
+        for k_t in ('T1', 'T2', 'T3', 'T4'):
+            if t.startswith(k_t):
+                return k_t
+        return None
+
+
+    cl_o['ajcc_stage'] = cl_o['pathologic_stage'].map(norm_stage).fillna(cl_o['clinical_stage'].map(norm_stage))
+    cl_o['T_cat'] = cl_o['pT'].map(norm_T).fillna(cl_o['cT'].map(norm_T))
+
+
+    def eval_cohort_row(label, sids, mut_df, sig_obj=sig_std, cna_map=None, disc_m_df=None):
+        sc_mat, fv = score_tumour_matrix(sids, mut_df, sig_obj)
+        ta_hits = sum(1 for s in sids if len(set(mut_df[mut_df.sid == s]['unit']) & tierA_set) > 0)
+        tertp_hits = sum(1 for s in sids if 'TERT:promoter' in set(mut_df[mut_df.sid == s]['unit']))
+        b1_vec = (sc_mat > thr_ref_1).astype(float) @ pz_std
+        b5_vec = (sc_mat > thr_ref_5).astype(float) @ pz_std
+        b1 = float(b1_vec.mean())
+        b5 = float(b5_vec.mean())
+        cna_det_vec = (2.0 * fv >= 0.005).astype(float)  # tumour DNA fraction TF = 2 * fv >= 0.5%
+        if cna_map is None:
+            cna_mat = np.full((len(sids), len(fv)), 0.78) * cna_det_vec[None, :]
+            cna_prev_val = 0.78
+        else:
+            c_vec = np.array([cna_map[s] for s in sids], dtype=float)
+            cna_mat = c_vec[:, None] * cna_det_vec[None, :]
+            cna_prev_val = float(c_vec.mean())
+        m5 = float(((1.0 - (1.0 - (sc_mat > thr_ref_4p5).astype(float)) * (1.0 - cna_mat)) @ pz_std).mean())
+        if disc_m_df is not None:
+            tu_sub = list(tumour_units(disc_m_df, sids))
+            d1, _, _, _, _ = evaluate(tau_d1, L_r_std, tu_sub, sig_obj)
+            d5, _, _, _, _ = evaluate(tau_d5, L_r_std, tu_sub, sig_obj)
+            d1_vec = np.array([
+                float(sig_obj.S(min([tau_d1[u] for u in us if u in tau_d1 and np.isfinite(tau_d1[u])])))
+                if any(u in tau_d1 and np.isfinite(tau_d1[u]) for u in us) else 0.0
+                for us in tu_sub
+            ])
+            diff_1 = b1_vec - d1_vec
+            rng_ci = np.random.default_rng(42)
+            idx_ci = rng_ci.integers(0, len(diff_1), size=(10000, len(diff_1)))
+            lo_1, hi_1 = np.quantile(diff_1[idx_ci].mean(axis=1), [0.025, 0.975])
+            p_w1 = 1.0 if np.allclose(diff_1, 0.0) else float(stats.wilcoxon(b1_vec, d1_vec, zero_method='wilcox', alternative='two-sided').pvalue)
+            gain_1 = float(diff_1.mean())
+        else:
+            d1 = d5 = gain_1 = lo_1 = hi_1 = p_w1 = np.nan
+        return dict(
+            cohort_stratum=label,
+            n_patients=len(sids),
+            TERTp_prev=tertp_hits / len(sids),
+            TierA_prev=ta_hits / len(sids),
+            somatic_CNA_prev=cna_prev_val,
+            discrete_sens_FP1pct=d1,
+            bayes_LLR_sens_FP1pct=b1,
+            paired_gain_FP1pct=gain_1,
+            paired_gain_95CI_lo_FP1pct=float(lo_1),
+            paired_gain_95CI_hi_FP1pct=float(hi_1),
+            paired_test_P_FP1pct=p_w1,
+            discrete_sens_FP5pct=d5,
+            bayes_LLR_sens_FP5pct=b5,
+            multimodal_LLR_CNA_sens_FP5pct=m5,
+        )
+
+
+    q_mu_sids = sorted(s2_seq144[s2_seq144['Final_classification'] == 'CNA_quiet']['sid'])
+    o_mu_sids = sorted(s2_seq144[s2_seq144['Final_classification'] == 'CNA_other']['sid'])
+    all_mu_sids = sorted(s2_seq144['sid'])
+
+    q_tcga_sids = sorted(ot_cna[ot_cna['CNA-classification'] == 'CNA-quiet']['sid'])
+    o_tcga_sids = sorted(ot_cna[ot_cna['CNA-classification'] == 'CNA-other']['sid'])
+    all_tcga_cna_sids = sorted(ot_cna['sid'])
+
+
+    def eval_muijlwijk_ipw_row(label, pop_sub):
+        n_pop = len(pop_sub)
+        n_q = int((pop_sub['Final_classification'] == 'CNA_quiet').sum())
+        n_o = int((pop_sub['Final_classification'] == 'CNA_other').sum())
+        w_q, w_o = n_q / n_pop, n_o / n_pop
+        seq_sub = s2_seq144[s2_seq144['Sample'].isin(pop_sub['Sample'])]
+        qs = sorted(seq_sub[seq_sub['Final_classification'] == 'CNA_quiet']['sid'])
+        os_ = sorted(seq_sub[seq_sub['Final_classification'] == 'CNA_other']['sid'])
+        rq = eval_cohort_row('q', qs, mu_rep, sig_std, mu_cna_map, mu_rep)
+        ro = eval_cohort_row('o', os_, mu_rep, sig_std, mu_cna_map, mu_rep)
+        sc_q, _ = score_tumour_matrix(qs, mu_rep, sig_std)
+        sc_o, _ = score_tumour_matrix(os_, mu_rep, sig_std)
+        b1_q = (sc_q > thr_ref_1).astype(float) @ pz_std
+        b1_o = (sc_o > thr_ref_1).astype(float) @ pz_std
+        tu_q = list(tumour_units(mu_rep, qs))
+        tu_o = list(tumour_units(mu_rep, os_))
+        d1_q = np.array([float(sig_std.S(min([tau_d1[u] for u in us if u in tau_d1 and np.isfinite(tau_d1[u])]))) if any(u in tau_d1 and np.isfinite(tau_d1[u]) for u in us) else 0.0 for us in tu_q])
+        d1_o = np.array([float(sig_std.S(min([tau_d1[u] for u in us if u in tau_d1 and np.isfinite(tau_d1[u])]))) if any(u in tau_d1 and np.isfinite(tau_d1[u]) for u in us) else 0.0 for us in tu_o])
+        diff_q, diff_o = b1_q - d1_q, b1_o - d1_o
+        rng_ipw = np.random.default_rng(42)
+        boot_ipw = w_q * diff_q[rng_ipw.integers(0, len(diff_q), size=(10000, len(diff_q)))].mean(axis=1) + w_o * diff_o[rng_ipw.integers(0, len(diff_o), size=(10000, len(diff_o)))].mean(axis=1)
+        lo_ipw, hi_ipw = np.quantile(boot_ipw, [0.025, 0.975])
+        gain_ipw = w_q * rq['paired_gain_FP1pct'] + w_o * ro['paired_gain_FP1pct']
+        se_ipw = float(boot_ipw.std(ddof=1))
+        p_ipw = float(2.0 * stats.norm.sf(abs(gain_ipw) / se_ipw)) if se_ipw > 0 else 1.0
+        out = dict(cohort_stratum=label, n_patients=n_pop)
+        for k_m in ['TERTp_prev', 'TierA_prev', 'somatic_CNA_prev', 'discrete_sens_FP1pct', 'bayes_LLR_sens_FP1pct']:
+            out[k_m] = w_q * rq[k_m] + w_o * ro[k_m]
+        out['paired_gain_FP1pct'] = w_q * rq['paired_gain_FP1pct'] + w_o * ro['paired_gain_FP1pct']
+        out['paired_gain_95CI_lo_FP1pct'] = float(lo_ipw)
+        out['paired_gain_95CI_hi_FP1pct'] = float(hi_ipw)
+        out['paired_test_P_FP1pct'] = p_ipw
+        for k_m in ['discrete_sens_FP5pct', 'bayes_LLR_sens_FP5pct', 'multimodal_LLR_CNA_sens_FP5pct']:
+            out[k_m] = w_q * rq[k_m] + w_o * ro[k_m]
+        return out
+
+
+    ext_val_rows = [
+        eval_cohort_row('Barthel 2017 TCGA Oral Cavity WGS subset (exome-only baseline)', wgs_sids, M_wgs_exome, sig_std, None, M),
+        eval_cohort_row('Barthel 2017 TCGA Oral Cavity WGS-complete (+ TERT promoter)', wgs_sids, M_wgs_full, sig_std, None, pd.concat([M, pd.DataFrame(extra_tert)], ignore_index=True)),
+        eval_cohort_row('Muijlwijk 2024 Primary OCSCC: CNA-quiet diploid census (lcWGS CNA = 0%)', q_mu_sids, mu_rep, sig_std, mu_cna_map, mu_rep),
+        eval_cohort_row('Muijlwijk 2024 Primary OCSCC: CNA-other sequenced subset (lcWGS CNA = 100%)', o_mu_sids, mu_rep, sig_std, mu_cna_map, mu_rep),
+        eval_cohort_row('Muijlwijk 2024 Primary OCSCC: All 144 TERTp + 29-gene + lcWGS tumours', all_mu_sids, mu_rep, sig_std, mu_cna_map, mu_rep),
+        eval_muijlwijk_ipw_row('Muijlwijk 2024 Primary OCSCC: IPW population estimate across all 802 screened cases', s2_screened),
+        eval_muijlwijk_ipw_row('Muijlwijk 2024 Primary OCSCC: AJCC8 Stage I IPW estimate (26 CNA-quiet, 209 CNA-other)', s2_screened[s2_screened['Disease_stage8'] == 'Stage I']),
+        eval_muijlwijk_ipw_row('Muijlwijk 2024 Primary OCSCC: AJCC8 Stage I-II IPW estimate (47 CNA-quiet, 333 CNA-other)', s2_screened[s2_screened['Disease_stage8_cat'] == 'Stage I-II']),
+        eval_cohort_row('TCGA HPV-neg Oral Cavity: CNA-quiet diploid stratum (measured CNA = 0%)', q_tcga_sids, M_rep_all[M_rep_all.sid.isin(q_tcga_sids)], sig_std, tcga_cna_map, M),
+        eval_cohort_row('TCGA HPV-neg Oral Cavity: CNA-other aneuploid stratum (measured CNA = 100%)', o_tcga_sids, M_rep_all[M_rep_all.sid.isin(o_tcga_sids)], sig_std, tcga_cna_map, M),
+        eval_cohort_row('TCGA HPV-neg Oral Cavity: All 284 patients with empirical per-patient CNA', all_tcga_cna_sids, M_rep_all[M_rep_all.sid.isin(all_tcga_cna_sids)], sig_std, tcga_cna_map, M),
+        eval_cohort_row('TCGA Oral Cavity: AJCC Stage I (standard shedding 0.65%)', sorted(cl_o[cl_o['ajcc_stage'] == 'Stage I']['sample']), M_rep_all, sig_std, None, M),
+        eval_cohort_row('TCGA Oral Cavity: AJCC Stage I (empirical T1-T2 shedding 0.80%)', sorted(cl_o[cl_o['ajcc_stage'] == 'Stage I']['sample']), M_rep_all, sig_t12, None, M),
+        eval_cohort_row('TCGA Oral Cavity: AJCC Stage II (standard shedding 0.65%)', sorted(cl_o[cl_o['ajcc_stage'] == 'Stage II']['sample']), M_rep_all, sig_std, None, M),
+        eval_cohort_row('TCGA Oral Cavity: AJCC Stage I-II early node-negative (standard 0.65%)', sorted(cl_o[cl_o['ajcc_stage'].isin(['Stage I', 'Stage II'])]['sample']), M_rep_all, sig_std, None, M),
+        eval_cohort_row('TCGA Oral Cavity: AJCC Stage I-II early node-negative (T1-T2 0.80%)', sorted(cl_o[cl_o['ajcc_stage'].isin(['Stage I', 'Stage II'])]['sample']), M_rep_all, sig_t12, None, M),
+        eval_cohort_row('TCGA Oral Cavity: AJCC Stage III-IV advanced (standard shedding 0.65%)', sorted(cl_o[cl_o['ajcc_stage'].isin(['Stage III', 'Stage IV'])]['sample']), M_rep_all, sig_std, None, M),
+        eval_cohort_row('TCGA Oral Cavity: Primary tumour T1 <= 2 cm (standard shedding 0.65%)', sorted(cl_o[cl_o['T_cat'] == 'T1']['sample']), M_rep_all, sig_std, None, M),
+        eval_cohort_row('MSK Oral Cavity: Primary tumours (TERTp assayed, standard 0.65%)', sorted(S[(S.cohort == 'MSK') & S.oral & (S.sample_type == 'Primary')].sid), M_rep_all, sig_std, None, M),
+        eval_cohort_row('MSK Oral Cavity: Primary tumours (TERTp assayed, T1-T2 shedding 0.80%)', sorted(S[(S.cohort == 'MSK') & S.oral & (S.sample_type == 'Primary')].sid), M_rep_all, sig_t12, None, M),
+    ]
+    ext_val_df = pd.DataFrame(ext_val_rows)
+    ext_val_df.to_csv('results/external_tertp_cna_and_stage.tsv', sep='\t', index=False)
+
+    n_mu_screened = len(s2_screened)
+    n_mu_cna_other_all = int((s2_screened['Final_classification'] == 'CNA_other').sum())
+    n_mu_cna_quiet_ta = sum(1 for s in q_mu_sids if len(set(mu_rep[mu_rep.sid == s]['unit']) & tierA_set) > 0)
+    n_mu_cna_other_ta = sum(1 for s in o_mu_sids if len(set(mu_rep[mu_rep.sid == s]['unit']) & tierA_set) > 0)
+    or_mu_ta, p_mu_ta = stats.fisher_exact([[n_mu_cna_quiet_ta, len(q_mu_sids) - n_mu_cna_quiet_ta], [n_mu_cna_other_ta, len(o_mu_sids) - n_mu_cna_other_ta]])
+
+    # AJCC8 early-stage CNA-quiet enrichment & census tissue coverage in Muijlwijk 2024 (N=802)
+    mu_st12 = s2_screened[s2_screened['Disease_stage8_cat'] == 'Stage I-II']
+    mu_st34 = s2_screened[s2_screened['Disease_stage8_cat'] == 'Stage III-IV']
+    mu_st1 = s2_screened[s2_screened['Disease_stage8'] == 'Stage I']
+    n_q_st12 = int((mu_st12['Final_classification'] == 'CNA_quiet').sum())
+    n_q_st34 = int((mu_st34['Final_classification'] == 'CNA_quiet').sum())
+    or_q_early, p_q_early = stats.fisher_exact([
+        [n_q_st12, len(mu_st12) - n_q_st12],
+        [n_q_st34, len(mu_st34) - n_q_st34],
+    ])
+    q_st1_sids = sorted(s2_seq144[s2_seq144['Sample'].isin(mu_st1['Sample']) & (s2_seq144['Final_classification'] == 'CNA_quiet')]['sid'])
+    q_st12_sids = sorted(s2_seq144[s2_seq144['Sample'].isin(mu_st12['Sample']) & (s2_seq144['Final_classification'] == 'CNA_quiet')]['sid'])
+    n_q_st1_ta = sum(1 for s in q_st1_sids if len(set(mu_rep[mu_rep.sid == s]['unit']) & tierA_set) > 0)
+    n_q_st12_ta = sum(1 for s in q_st12_sids if len(set(mu_rep[mu_rep.sid == s]['unit']) & tierA_set) > 0)
+    n_o_st1 = int((mu_st1['Final_classification'] == 'CNA_other').sum())
+    n_o_st12 = int((mu_st12['Final_classification'] == 'CNA_other').sum())
+
+    n_tcga_q_ta = sum(1 for s in q_tcga_sids if len(set(M_rep_all[M_rep_all.sid == s]['unit']) & tierA_set) > 0)
+    n_tcga_o_ta = sum(1 for s in o_tcga_sids if len(set(M_rep_all[M_rep_all.sid == s]['unit']) & tierA_set) > 0)
+    or_tcga_ta, p_tcga_ta = stats.fisher_exact([[n_tcga_q_ta, len(q_tcga_sids) - n_tcga_q_ta], [n_tcga_o_ta, len(o_tcga_sids) - n_tcga_o_ta]])
+
+    print('\n--- External TERTp/CNA-quiet cohorts and AJCC stage validation ---')
+    print(ext_val_df.round(4).to_string(index=False))
+    print(f'Muijlwijk 2024 population tissue complementarity (Tier A SNV or somatic CNA): {n_mu_cna_other_all + n_mu_cna_quiet_ta}/{n_mu_screened} ({100*(n_mu_cna_other_all + n_mu_cna_quiet_ta)/n_mu_screened:.1f}%); CNA-quiet Tier A fold = {(n_mu_cna_quiet_ta/len(q_mu_sids))/(n_mu_cna_other_ta/len(o_mu_sids)):.2f}x, OR = {or_mu_ta:.2f}, P = {p_mu_ta:.4g}')
+    print(f'Muijlwijk 2024 early AJCC8 Stage I-II CNA-quiet enrichment: {n_q_st12}/{len(mu_st12)} ({100*n_q_st12/len(mu_st12):.1f}%) vs Stage III-IV {n_q_st34}/{len(mu_st34)} ({100*n_q_st34/len(mu_st34):.1f}%), {(n_q_st12/len(mu_st12))/(n_q_st34/len(mu_st34)):.2f}-fold, OR = {or_q_early:.2f}, P = {p_q_early:.4g}')
+    print(f'Muijlwijk 2024 census Stage I Tier A or CNA: {n_o_st1 + n_q_st1_ta}/{len(mu_st1)} ({100*(n_o_st1 + n_q_st1_ta)/len(mu_st1):.1f}%); Stage I-II: {n_o_st12 + n_q_st12_ta}/{len(mu_st12)} ({100*(n_o_st12 + n_q_st12_ta)/len(mu_st12):.1f}%)')
+    print(f'TCGA HPV-neg tissue complementarity (coding Tier A or somatic CNA): {len(o_tcga_sids) + n_tcga_q_ta}/{len(all_tcga_cna_sids)} ({100*(len(o_tcga_sids) + n_tcga_q_ta)/len(all_tcga_cna_sids):.1f}%); CNA-quiet Tier A fold = {(n_tcga_q_ta/len(q_tcga_sids))/(n_tcga_o_ta/len(o_tcga_sids)):.2f}x, OR = {or_tcga_ta:.2f}, P = {p_tcga_ta:.4g}')
+
+    # ---------- Vickers decision curve analysis and coupled two-step sequential triage ----------
+    rinse_df = pd.read_csv('results/rinse_frontier.tsv', sep='\t')
+    llr_sum = pd.read_csv('results/bayesian_llr_summary.tsv', sep='\t')
+    rinse_k30 = rinse_df[(rinse_df.k == 30) & np.isclose(rinse_df.LoD, 0.0002)]
+
+
+    def get_rinse_pair(panel_nm):
+        rm = rinse_k30[(rinse_k30.panel == panel_nm) & (rinse_k30.cohort == 'MSK')].iloc[0]
+        rt = rinse_k30[(rinse_k30.panel == panel_nm) & (rinse_k30.cohort == 'TCGA')].iloc[0]
+        return float(rm.FP), float(rm.sens), float(rt.sens)
+
+
+    def get_llr_pair(model_nm):
+        re = llr_sum[llr_sum.model == model_nm].iloc[0]
+        return float(re.FP), float(re.sens_MSK), float(re.sens_TCGA)
+
+
+    dca_models = [
+        ('Naive core-7', *get_rinse_pair('Naive core-7')),
+        ('Background-aware Tier A', *get_rinse_pair('Background-aware Tier A')),
+        ('Discrete VAF-gated (FP <= 1%)', *get_rinse_pair('Optimised (FP<=0.01; trained MSK)')),
+        ('Discrete VAF-gated (FP <= 5%)', *get_rinse_pair('Optimised (FP<=0.05; trained MSK)')),
+        ('Bayesian composite LLR (FP <= 1%)', *get_llr_pair('Bayesian composite LLR (VAF + context; FP <= 1%, trained MSK)')),
+        ('Bayesian composite LLR (FP <= 5%)', *get_llr_pair('Bayesian composite LLR (VAF + context; FP <= 5%, trained MSK)')),
+        ('Multimodal Bayesian LLR + lcWGS CNA (FP <= 5%)', *get_llr_pair('Multimodal Bayesian LLR + paired lcWGS CNA (total FP <= 5%, trained MSK)')),
+    ]
+
+    fp_c7, _, st_c7 = dca_models[0][1:]
+    dca_rows = []
+    for pi, setting_nm, pt_grid in [
+        (0.01, 'High-risk screening clinic (prevalence 1.0%)', [0.005, 0.01, 0.015, 0.02, 0.03, 0.04, 0.05]),
+        (0.05, 'Symptomatic mucosal referral clinic (prevalence 5.0%)', [0.02, 0.03, 0.05, 0.075, 0.10, 0.15, 0.20]),
+    ]:
+        for pt in pt_grid:
+            w = pt / (1.0 - pt)
+            nb_all = pi - (1.0 - pi) * w
+            nb_c7_t = pi * st_c7 - (1.0 - pi) * fp_c7 * w
+            dca_rows.append(dict(
+                clinical_setting=setting_nm, prevalence=pi, threshold_prob_pt=pt, model='Treat all (biopsy everyone)',
+                FP=1.0, sens_MSK=1.0, sens_TCGA=1.0,
+                NB_MSK_per_1000=1000.0 * nb_all, NB_TCGA_per_1000=1000.0 * nb_all,
+                sNB_MSK=nb_all / pi, sNB_TCGA=nb_all / pi,
+                biopsies_avoided_vs_all_TCGA=0.0, biopsies_avoided_vs_core7_TCGA=1000.0 * (nb_all - nb_c7_t) / w,
+            ))
+            for m_nm, fp_v, sm_v, st_v in dca_models:
+                nb_m = pi * sm_v - (1.0 - pi) * fp_v * w
+                nb_t = pi * st_v - (1.0 - pi) * fp_v * w
+                dca_rows.append(dict(
+                    clinical_setting=setting_nm, prevalence=pi, threshold_prob_pt=pt, model=m_nm,
+                    FP=fp_v, sens_MSK=sm_v, sens_TCGA=st_v,
+                    NB_MSK_per_1000=1000.0 * nb_m, NB_TCGA_per_1000=1000.0 * nb_t,
+                    sNB_MSK=nb_m / pi, sNB_TCGA=nb_t / pi,
+                    biopsies_avoided_vs_all_TCGA=1000.0 * (nb_t - nb_all) / w,
+                    biopsies_avoided_vs_core7_TCGA=1000.0 * (nb_t - nb_c7_t) / w,
+                ))
+    dca_df = pd.DataFrame(dca_rows)
+    dca_df.to_csv('results/decision_curve_analysis.tsv', sep='\t', index=False)
+
+    # Coupled 30-patch Poisson-thinned Monte Carlo + patient-genotype coupled two-step sequential clinical triage
+    fp_brush_cna_jeffreys = 0.5 / 235.0  # Jeffreys posterior mean on 0/234 Poell 2023 + Berger 2026 non-cancer brushes
+    fp_brush_cna_cp95 = float(stats.beta.ppf(0.975, 1, 234))  # Two-sided 95% Clopper-Pearson upper bound on 0/234
+    rng_triage = np.random.default_rng(144)
+    n_mc_triage = 500000
+    sc_rinse_triage, p1_max_ta_vaf = simulate_null_llr(
+        allu, ratio_M, d_lam_true, v_grid, normal_tri_probs_by_u, ctx_M, rng_triage,
+        n_mc=n_mc_triage, patch1_units=tierA_set, k_eff=k_rinse,
+    )
+    rinse_cna_fp_triage = rng_triage.random(n_mc_triage) < 0.005
+    brush_cna_fp_triage = rng_triage.random(n_mc_triage) < fp_brush_cna_jeffreys
+    brush_cna_fp_cp95 = np.random.default_rng(60).random(n_mc_triage) < fp_brush_cna_cp95
+
+
+    sc_mu_q_std, _ = score_tumour_matrix(q_mu_sids, mu_rep, sig_std)
+    sc_mu_o_std, _ = score_tumour_matrix(o_mu_sids, mu_rep, sig_std)
+    w_mu_q_all = float((s2_screened['Final_classification'] == 'CNA_quiet').mean())
+    w_mu_o_all = 1.0 - w_mu_q_all
+
+
+    def coupled_two_step_sens(sids, sc_mat, fv, mut_df, step1_mode, cna_map=None, c_brush=0.95):
+        sub_df = mut_df[mut_df.sid.isin(sids)]
+        ta_sids = set(sub_df[sub_df.unit.isin(tierA_set)]['sid'])
+        cna_rinse = (2.0 * fv >= 0.005).astype(float)  # tumour DNA fraction TF = 2 * fv >= 0.5%
+        tot_s = []
+        for idx_s, sid in enumerate(sids):
+            sc = sc_mat[idx_s]
+            has_ta = sid in ta_sids
+            p_cna = cna_map[sid] if (cna_map is not None and sid in cna_map) else 0.78
+            if step1_mode == 'b1':
+                s1_pos = float((sc > thr_ref_1) @ pz_std)
+                s1_neg = s1_pos
+            elif step1_mode == 'b5':
+                s1_pos = float((sc > thr_ref_5) @ pz_std)
+                s1_neg = s1_pos
+            else:
+                s1_pos = float((1.0 - (1.0 - (sc > thr_ref_4p5).astype(float)) * (1.0 - cna_rinse)) @ pz_std)
+                s1_neg = float((sc > thr_ref_4p5) @ pz_std)
+            s_joint = p_cna * s1_pos * c_brush + (1.0 - p_cna) * s1_neg * (c_brush if has_ta else 0.0)
+            tot_s.append(s_joint)
+        return float(np.mean(tot_s))
+
+
+    triage_rows = []
+    for brush_vaf, c_brush_val, b_cna_arr, brush_lbl in [
+        (0.025, 0.95, brush_cna_fp_triage, 'Focal brush Tier A (>=2.5% VAF, Poell clinical threshold) or lcWGS CNA'),
+        (0.010, 0.95, brush_cna_fp_triage, 'Focal brush Tier A (>=1.0% VAF) or lcWGS CNA'),
+        (0.025, 26.0 / 31.0, brush_cna_fp_triage, 'Focal brush Tier A (>=2.5% VAF) or lcWGS CNA (Poell 83.9% keratotic leukoplakia capture check)'),
+        (0.025, 0.95, brush_cna_fp_cp95, 'Focal brush Tier A (>=2.5% VAF) or lcWGS CNA (95% CI upper-bound brush CNA FP = 1.56% check)'),
+    ]:
+        step2_pos_triage = (p1_max_ta_vaf >= brush_vaf) | b_cna_arr
+        is_check_row = (c_brush_val < 0.90) or ('95% CI upper-bound' in brush_lbl)
+        for m_code, step1_nm, step1_pos_triage, (fp1_ref, s1_M, s1_T) in [
+            ('b1', 'Bayesian composite LLR rinse (FP <= 1%)', sc_rinse_triage > thr_ref_1, get_llr_pair('Bayesian composite LLR (VAF + context; FP <= 1%, trained MSK)')),
+            ('b5', 'Bayesian composite LLR rinse (FP <= 5%)', sc_rinse_triage > thr_ref_5, get_llr_pair('Bayesian composite LLR (VAF + context; FP <= 5%, trained MSK)')),
+            ('mm5', 'Multimodal Bayesian LLR + lcWGS CNA rinse (FP <= 5%)', (sc_rinse_triage > thr_ref_4p5) | rinse_cna_fp_triage, get_llr_pair('Multimodal Bayesian LLR + paired lcWGS CNA (total FP <= 5%, trained MSK)')),
+        ]:
+            if is_check_row and m_code == 'b5':
+                continue
+            fp_joint = float((step1_pos_triage & step2_pos_triage).mean())
+            s_joint_M = coupled_two_step_sens(oralM, sc_M_std, fv_std, M_rep_all, m_code, cna_map=None, c_brush=c_brush_val)
+            s_joint_T = coupled_two_step_sens(oralT, sc_T_std, fv_std, M_rep_all, m_code, cna_map=tcga_cna_map, c_brush=c_brush_val)
+            s_joint_Mu = (
+                w_mu_q_all * coupled_two_step_sens(q_mu_sids, sc_mu_q_std, fv_std, mu_rep, m_code, cna_map=mu_cna_map, c_brush=c_brush_val)
+                + w_mu_o_all * coupled_two_step_sens(o_mu_sids, sc_mu_o_std, fv_std, mu_rep, m_code, cna_map=mu_cna_map, c_brush=c_brush_val)
+            )
+            triage_row = dict(
+                step1_rinse_rule=step1_nm,
+                step2_reflex_brush_rule=brush_lbl,
+                step1_FP=fp1_ref,
+                noncancer_discharged_at_step1=1.0 - fp1_ref,
+                joint_pathway_FP=fp_joint,
+                joint_pathway_specificity=1.0 - fp_joint,
+                joint_sens_MSK=s_joint_M,
+                joint_sens_TCGA=s_joint_T,
+                joint_sens_Muijlwijk802_IPW=s_joint_Mu,
+            )
+            for pi, tag in [(0.003, 'prev_0p3pct'), (0.01, 'prev_1pct'), (0.05, 'prev_5pct')]:
+                ppv1_M = (pi * s1_M) / (pi * s1_M + (1.0 - pi) * fp1_ref)
+                ppv2_M = (pi * s_joint_M) / (pi * s_joint_M + (1.0 - pi) * fp_joint)
+                ppv2_T = (pi * s_joint_T) / (pi * s_joint_T + (1.0 - pi) * fp_joint)
+                ppv2_Mu = (pi * s_joint_Mu) / (pi * s_joint_Mu + (1.0 - pi) * fp_joint)
+                triage_row[f'step1_PPV_MSK_{tag}'] = ppv1_M
+                triage_row[f'joint_PPV_MSK_{tag}'] = ppv2_M
+                triage_row[f'joint_PPV_TCGA_{tag}'] = ppv2_T
+                triage_row[f'joint_PPV_Muijlwijk802_{tag}'] = ppv2_Mu
+                triage_row[f'joint_NNB_MSK_{tag}'] = 1.0 / ppv2_M
+                triage_row[f'joint_NNB_Muijlwijk802_{tag}'] = 1.0 / ppv2_Mu
+            triage_rows.append(triage_row)
+
+    triage_df = pd.DataFrame(triage_rows)
+    triage_df.to_csv('results/two_step_sequential_pathway.tsv', sep='\t', index=False)
+    print('\n--- Coupled two-step sequential clinical triage ---')
+    print(triage_df.round(4).to_string(index=False))
+
+    # ---------- Shapiro-Wilk normality and cross-ancestry correlation summary ----------
+    def summarise_corr_pair(df, uk_col, jp_col, src_file, positive_only=False):
+        raw_x = df[uk_col].to_numpy(dtype=float)
+        raw_y = df[jp_col].to_numpy(dtype=float)
+        spear = stats.spearmanr(raw_x, raw_y)
+        mask = ((raw_x > 0) & (raw_y > 0)) if positive_only else np.ones(len(df), dtype=bool)
+        lx, ly = np.log10(raw_x[mask]), np.log10(raw_y[mask])
+        sw_x = stats.shapiro(lx)
+        sw_y = stats.shapiro(ly)
+        pear = stats.pearsonr(lx, ly)
+        return {
+            'source_file': src_file,
+            'n_genes_total': int(len(df)),
+            'n_genes_positive_pair': int(mask.sum()),
+            'shapiro_log10_uk_W': round(float(sw_x.statistic), 4),
+            'shapiro_log10_uk_P': round(float(sw_x.pvalue), 6),
+            'shapiro_log10_japan_W': round(float(sw_y.statistic), 4),
+            'shapiro_log10_japan_P': round(float(sw_y.pvalue), 6),
+            'both_normal_p_ge_0p05': bool(sw_x.pvalue >= 0.05 and sw_y.pvalue >= 0.05),
+            'pearson_log10_r': round(float(pear.statistic), 4),
+            'pearson_log10_P': float(f'{pear.pvalue:.4e}'),
+            'spearman_rho': round(float(spear.statistic), 4),
+            'spearman_P': float(f'{spear.pvalue:.4e}') if spear.pvalue < 1e-3 else round(float(spear.pvalue), 6),
+        }
+
+
+    yok_corr = pd.read_csv('results/yokoyama_gene_validation.tsv', sep='\t')
+    norm_corr_summary = {
+        'yokoyama_clones_ge0p16': summarise_corr_pair(
+            yok_corr, 'lawson_ge0.16', 'per_swab', 'results/yokoyama_gene_validation.tsv',
+        ),
+        'cross_ancestry_wnon': summarise_corr_pair(
+            dnds_df, 'oral_UK_wnon', 'oral_Japan_wnon', 'results/cross_ancestry_dnds.tsv', positive_only=True,
+        ),
+        'cross_ancestry_wmis': summarise_corr_pair(
+            dnds_df, 'oral_UK_wmis', 'oral_Japan_wmis', 'results/cross_ancestry_dnds.tsv', positive_only=True,
+        ),
+    }
+    with open('results/normality_and_correlations.json', 'w', encoding='utf-8') as fh_norm:
+        json.dump(norm_corr_summary, fh_norm, indent=2)
+        fh_norm.write('\n')
 
 
 def main():
