@@ -1,4 +1,4 @@
-# Shared-frailty calibration, blood CH burden, external CNA-quiet validation, DCA, and two-step triage
+# Shared-frailty calibration, cross-ancestry selection, blood clonal haematopoiesis, external stage validation, DCA, and two-step triage
 import os
 import sys
 sys.path.insert(0, 'scripts/lib')
@@ -813,8 +813,120 @@ def run_clinical_translation_and_ch():
         fh_norm.write('\n')
 
 
+def export_reference_unit_rates(out_path='scripts/reference_unit_rates.tsv'):
+    """Export precomputed marker-unit rates, motif Bayes factors, dispersion bounds, and OSCC hit indices
+    used by the standalone command-line calculator scripts/oscc_panel_calculator.py."""
+    n = pd.read_pickle('work/normal_cls.pkl')
+    M = pd.read_pickle('work/cancer_cls.pkl')
+    S = pd.read_pickle('work/cancer_samples.pkl')
+    unit_lr_df = pd.read_csv('results/unit_likelihood_ratios.tsv', sep='\t', index_col=0)
+    panels_def = json.load(open('results/panels.json', encoding='utf-8'))
+    yok_meta = json.load(open('results/yokoyama_summary.json', encoding='utf-8'))
+    site_mrd = pd.read_csv('results/mrd_site_coincidence.tsv', sep='\t')
+    allu = sorted(unit_lr_df.index)
+
+    L_base = unit_lambda(n, units=allu, grid=GRID)
+    mol_base = unit_molec(n, allu)
+    oralM = sorted(S[(S.cohort == 'MSK') & S.oral].sid)
+    oralT = sorted(S[(S.cohort == 'TCGA') & S.oral].sid)
+    oral_all = sorted(set(oralM) | set(oralT))
+    prev_df, _ = platform_unit_prevalence(M, S, allu)
+    TUm = list(tumour_units(M, oralM))
+    TUt = list(tumour_units(M, oralT))
+
+    bed3 = pd.read_excel('data/lawson/sp/MOESM3.xlsx', sheet_name='Chromosome coordinates', header=1)
+    bait_bp = float((pd.to_numeric(bed3['end']) - pd.to_numeric(bed3['start'])).sum())
+    mu_neutral_site = (len(n) / (DX_TOTAL_ORAL * bait_bp)) / 3.0
+    nb_r_hi = float(yok_meta['nb_r_covariate_adj'])
+    nb_r_lo = float(yok_meta['nb_r_254_zero_bound'])
+
+    m5_blood = pd.read_excel('data/lawson/sp/MOESM5.xlsx', sheet_name='dNdScv_output_blood')
+    m5_blood['gene_clean'] = m5_blood['gene_name'].replace({'CDKN2A.p16INK4a': 'CDKN2A', 'CDKN2A.p14arf': 'CDKN2A_ARF'})
+    m5_b = m5_blood[m5_blood['gene_clean'] != 'CDKN2A_ARF'].set_index('gene_clean')
+
+    tx = json.load(open('data/lawson/tx.json', encoding='utf-8'))
+    resolve_cancer_tri, _ = build_tri_resolver(tx, n)
+    n_rep, _ = extract_normal_tri_probs(n)
+    n_rep['mgrp'] = n_rep['tri_key'].map(mut_motif_group)
+
+    M_rep_all = M[M.sid.isin(set(oral_all)) & M.reportable].copy()
+    M_rep_all['tri_key'] = [resolve_cancer_tri(r_m) for _, r_m in M_rep_all.iterrows()]
+    M_rep_all['mgrp'] = M_rep_all['tri_key'].map(mut_motif_group)
+    ctx_bf_msk = _shared_ctx_bf(M_rep_all[M_rep_all.sid.isin(set(oralM))], n_rep, prior_w=8.0)
+    ctx_bf_atlas = _shared_ctx_bf(M_rep_all, n_rep, prior_w=8.0)
+
+    site_mrd['mu_ge'] = site_mrd['mutant_molecules'] / site_mrd['dx_eff']
+    top_by_gene = site_mrd.sort_values('mu_ge', ascending=False).groupby('gene').first()
+    core7_set = set(panels_def['Naive core-7'])
+
+    motif_order = [
+        ('APOBEC', 'APOBEC (TCW>T/G)'),
+        ('CpG', 'Aging CpG>TpG (NCG>T)'),
+        ('CtoA', 'C>A transversion'),
+        ('Other', 'Other SNV'),
+        ('Indel', 'Indel_or_MNV'),
+    ]
+
+    rows = []
+    for u in allu:
+        g_u, cls_u = u.split(':', 1)
+        val_b = 0.0
+        if cls_u != 'promoter' and g_u in m5_b.index:
+            rb = m5_b.loc[g_u]
+            if cls_u == 'trunc':
+                val_b = 1000.0 * float(rb['n_non'] + rb['n_spl'] + rb['n_ind']) / DX_TOTAL_BLOOD
+            elif cls_u == 'mis':
+                val_b = 1000.0 * float(rb['n_mis']) / DX_TOTAL_BLOOD
+            elif cls_u == 'hotspot':
+                n_g_mis = len(n[(n.gene == g_u) & n.impact.isin(['Missense', 'Inframe_indel'])])
+                n_g_hs = len(n[(n.gene == g_u) & (n.unit == u)])
+                val_b = 1000.0 * (float(rb['n_mis']) * (n_g_hs / max(n_g_mis, 1))) / DX_TOTAL_BLOOD
+
+        sub_nu = n_rep[n_rep.unit == u]
+        vc_m = sub_nu['mgrp'].value_counts(normalize=True) if len(sub_nu) else pd.Series(dtype=float)
+        msk_idx = ';'.join(str(i) for i, us in enumerate(TUm) if u in us)
+        tcga_idx = ';'.join(str(i) for i, us in enumerate(TUt) if u in us)
+
+        top_snv_lbl = str(top_by_gene.loc[g_u, 'site']) if g_u in top_by_gene.index else ''
+        top_snv_mu = float(top_by_gene.loc[g_u, 'mu_ge']) if g_u in top_by_gene.index else 0.0
+
+        rec = {
+            'unit': u,
+            'tier': str(unit_lr_df.loc[u, 'tier']),
+            'in_core7': 1 if u in core7_set else 0,
+            'prev': float(unit_lr_df.loc[u, 'prev']),
+            'prev_MSK': np.nan if pd.isna(prev_df.loc[u, 'prev_MSK']) else float(prev_df.loc[u, 'prev_MSK']),
+            'prev_TCGA': np.nan if pd.isna(prev_df.loc[u, 'prev_TCGA']) else float(prev_df.loc[u, 'prev_TCGA']),
+            'mol_per_ge': float(mol_base.loc[u]),
+            'blood_rep_per_1000ge': val_b,
+        }
+        for g_col in GRID:
+            rec[f'lam_{g_col:g}'] = float(L_base.loc[u, g_col])
+        for short_k, grp_nm in motif_order:
+            rec[f'norm_p_{short_k}'] = float(vc_m.get(grp_nm, 0.0))
+        for short_k, grp_nm in motif_order:
+            rec[f'bf_atlas_{short_k}'] = float(ctx_bf_atlas.get((g_u, grp_nm), 1.0))
+        for short_k, grp_nm in motif_order:
+            rec[f'bf_msk_{short_k}'] = float(ctx_bf_msk.get((g_u, grp_nm), 1.0))
+        rec['top_oscc_snv'] = top_snv_lbl
+        rec['top_snv_mol_per_ge'] = top_snv_mu
+        rec['mu_neutral_site'] = mu_neutral_site
+        rec['nb_r_hi'] = nb_r_hi
+        rec['nb_r_lo'] = nb_r_lo
+        rec['n_msk_total'] = len(TUm)
+        rec['n_tcga_total'] = len(TUt)
+        rec['msk_case_idx'] = msk_idx
+        rec['tcga_case_idx'] = tcga_idx
+        rows.append(rec)
+
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    pd.DataFrame(rows).to_csv(out_path, sep='\t', index=False)
+
+
 def main():
     run_clinical_translation_and_ch()
+    if os.path.isdir('scripts'):
+        export_reference_unit_rates()
 
 
 if __name__ == '__main__':

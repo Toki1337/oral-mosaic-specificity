@@ -13,6 +13,23 @@ MOTIF_GROUPS = [
     'Indel_or_MNV',
 ]
 
+VARIANT_CLASS_ALIASES = {
+    'promoter': 'promoter',
+    'prom': 'promoter',
+    'tertp': 'promoter',
+    'trunc': 'trunc',
+    'truncating': 'trunc',
+    'nonsense': 'trunc',
+    'frameshift': 'trunc',
+    'splice': 'trunc',
+    'mis': 'mis',
+    'missense': 'mis',
+    'inframe_indel': 'mis',
+    'hotspot': 'hotspot',
+    'hs': 'hotspot',
+}
+
+
 def revcomp_seq(seq_str):
     return seq_str.translate(COMP_TABLE)[::-1]
 
@@ -58,6 +75,8 @@ def build_tri_resolver(tx_dict, normal_df):
 
 def mut_motif_group(tri):
     """Map a 96-channel pyrimidine trinucleotide string (or motif / Indel tag) to one of the 5 motif groups."""
+    if tri in MOTIF_GROUPS:
+        return tri
     if not isinstance(tri, str) or len(tri) != 5 or '>' not in tri:
         return 'Indel_or_MNV'
     ctx, alt = tri[:3], tri[4]
@@ -67,6 +86,28 @@ def mut_motif_group(tri):
         return 'Aging CpG>TpG (NCG>T)'
     if ctx[1] == 'C' and alt == 'A':
         return 'C>A transversion'
+    return 'Other SNV'
+
+
+def parse_cli_motif_group(tri_spec):
+    """Parse an optional CLI trinucleotide or motif shorthand into one of the 5 motif groups."""
+    if not isinstance(tri_spec, str) or not tri_spec.strip():
+        return None
+    ts = tri_spec.strip().upper()
+    if ts in ('APOBEC', 'TCW>T', 'TCW>G', 'TCW>T/G'):
+        return 'APOBEC (TCW>T/G)'
+    if ts in ('CPG', 'NCG>T', 'CPG>TPG'):
+        return 'Aging CpG>TpG (NCG>T)'
+    if ts in ('C>A', 'CTOA'):
+        return 'C>A transversion'
+    if ts in ('INDEL', 'MNV', 'INDEL_OR_MNV', 'DEL', 'INS'):
+        return 'Indel_or_MNV'
+    if ts in ('OTHER', 'OTHER_SNV'):
+        return 'Other SNV'
+    if len(ts) == 5 and '>' in ts:
+        ref3, alt1 = ts[:3], ts[4]
+        if all(ch in 'ACGT' for ch in ref3) and alt1 in 'ACGT':
+            return mut_motif_group(norm_tri_channel(ref3, alt1))
     return 'Other SNV'
 
 
@@ -156,6 +197,7 @@ def simulate_null_llr(
     use_ctx=True,
     agg_mode='sum',
     r_gamma=None,
+    active_mask=None,
     patch1_units=None,
     k_eff=30,
 ):
@@ -167,6 +209,8 @@ def simulate_null_llr(
     eta = None if r_gamma is None else rng.gamma(shape=r_gamma, scale=1.0 / r_gamma, size=n_mc)
 
     for i_u, u in enumerate(units):
+        if active_mask is not None and not active_mask[i_u]:
+            continue
         lu = float(tot_u[i_u])
         is_ta = track_patch1 and (u in patch1_units)
         if lu <= 1e-12 or ((not is_ta) and ratio_ub[i_u].max() <= 0):
