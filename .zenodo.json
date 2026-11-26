@@ -1,0 +1,32 @@
+{
+  "title": "Clonal Driver Mutations in Normal Oral Epithelium Set the Specificity Ceiling of Mutation-Based Oral Cancer Detection (Analysis Code and Panel Calculator)",
+  "description": "Python and R computational analysis pipeline, vector figure scripts, and standalone command-line oral panel specificity, single-sample Bayesian log-likelihood-ratio scorer, and minimal residual disease design calculator.",
+  "upload_type": "software",
+  "version": "1.0.0",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Dou, Wendi",
+      "affiliation": "I.M. Sechenov First Moscow State Medical University (Sechenov University)",
+      "orcid": "0009-0008-2815-3726"
+    },
+    {
+      "name": "Yu, Xiang",
+      "affiliation": "I.M. Sechenov First Moscow State Medical University (Sechenov University)",
+      "orcid": "0009-0008-1383-1862"
+    },
+    {
+      "name": "Zhang, Shangmin",
+      "affiliation": "I.M. Sechenov First Moscow State Medical University (Sechenov University)",
+      "orcid": "0009-0003-1846-9333"
+    }
+  ],
+  "keywords": [
+    "oral squamous cell carcinoma",
+    "somatic mosaicism",
+    "clonal evolution",
+    "liquid biopsy",
+    "limit of detection",
+    "minimal residual disease"
+  ]
+}
